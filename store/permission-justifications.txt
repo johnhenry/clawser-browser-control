@@ -22,7 +22,7 @@ Needed to run the extension's own page reader and input code in a tab: read the 
 
 userScripts
 -----------
-Used only so a person can run a script they wrote themselves in the Clawser workspace on a page. It is off for a paired page until the person turns on the matching per-page switch in the options page, and it is never offered through the viaframe bridge. The scripts are the person's own; none are fetched from a server.
+Used only so a person can run a script they wrote themselves in the Clawser workspace on a page. It is off for a paired page until the person turns on the matching per-page switch in the options page, and it is never offered through the mallory bridge. The scripts are the person's own; none are fetched from a server.
 
 webRequest
 ----------
@@ -30,7 +30,7 @@ Used only to observe request metadata (method, status, type and an address with 
 
 cookies
 -------
-Used only when a person has switched on the cookies capability for one paired page in the options page. It is off by default and is not offered through the viaframe bridge. Cookie values stay on the machine and go only to that paired page.
+Used only when a person has switched on the cookies capability for one paired page in the options page. It is off by default and is not offered through the mallory bridge. Cookie values stay on the machine and go only to that paired page.
 
 storage
 -------
@@ -103,7 +103,7 @@ Needed to run the extension's own page reader and input code in a tab: read the 
 
 userScripts
 -----------
-Used only so a person can run a script they wrote themselves in the Clawser workspace on a page. It is off for a paired page until the person turns on the matching per-page switch in the options page, and it is never offered through the viaframe bridge. The scripts are the person's own; none are fetched from a server.
+Used only so a person can run a script they wrote themselves in the Clawser workspace on a page. It is off for a paired page until the person turns on the matching per-page switch in the options page, and it is never offered through the mallory bridge. The scripts are the person's own; none are fetched from a server.
 
 webRequest
 ----------
@@ -111,7 +111,7 @@ Used only to observe request metadata (method, status, type and an address with 
 
 cookies
 -------
-Used only when a person has switched on the cookies capability for one paired page in the options page. It is off by default and is not offered through the viaframe bridge. Cookie values stay on the machine and go only to that paired page.
+Used only when a person has switched on the cookies capability for one paired page in the options page. It is off by default and is not offered through the mallory bridge. Cookie values stay on the machine and go only to that paired page.
 
 storage
 -------

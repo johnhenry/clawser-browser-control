@@ -82,7 +82,7 @@ Decision needed from the owner first: who owns the Apple account, and whether a 
 
 ## Screenshots
 
-The existing images in `store/` come from the first release and show the blanket model. Take new ones that show the per-site grants (the options page's "Granted sites" list with the class boxes), at 1280x800. A browser test run on Chromium with `VIAFRAME_EXT_BROWSER=chromium` opens that page; or load the unpacked extension (`chrome://extensions`, Developer mode, Load unpacked), pair a page, grant a site, and screenshot the options page.
+The existing images in `store/` come from the first release and show the blanket model. Take new ones that show the per-site grants (the options page's "Granted sites" list with the class boxes), at 1280x800. A browser test run on Chromium with `MALLORY_EXT_BROWSER=chromium` opens that page; or load the unpacked extension (`chrome://extensions`, Developer mode, Load unpacked), pair a page, grant a site, and screenshot the options page.
 
 ## Checklist of what only a person can finish
 
