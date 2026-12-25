@@ -43,7 +43,23 @@
           <button type="button" id="btn-workflow" aria-describedby="d-workflow">Create workflow</button>
           <span id="d-workflow" class="desc">Put steps on a page together, such as open, click and fill in. You review them in clawser, and it asks before each step that changes a page.</span>
         </li>
+        <li>
+          <button type="button" id="btn-record" aria-describedby="d-record">Record workflow</button>
+          <span id="d-record" class="desc">Do the steps yourself on one page while the extension notes your clicks and typing. Off until you start it, and shown on the page while it is on.</span>
+        </li>
       </ul>
+    </section>
+
+    <section id="recording" aria-labelledby="rec-h" hidden>
+      <h2 id="rec-h" tabindex="-1">Recording</h2>
+      <p id="rec-state" role="status" aria-live="polite"></p>
+      <p id="rec-skipped" class="hint" hidden></p>
+      <ol id="rec-steps" aria-labelledby="rec-h"></ol>
+      <div class="row">
+        <button type="button" id="btn-rec-stop" hidden>Stop recording</button>
+        <button type="button" id="btn-rec-send" hidden>Send draft to clawser</button>
+        <button type="button" id="btn-rec-discard">Discard</button>
+      </div>
     </section>
 
     <section id="picker" aria-labelledby="picker-title" hidden>

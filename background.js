@@ -150,6 +150,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     );
     return true;
   }
+  // Messages from recorder.js, only from the tab being recorded (checked in handleRecorderMessage).
+  if (msg && msg.type === REC_MARKER) {
+    handleRecorderMessage(msg, sender).then(sendResponse, () => sendResponse({ recording: false }));
+    return true;
+  }
   if (!msg || msg.type !== MARKER) return false;
 
   // Pairing handshake: the content script of a page asks "am I paired, and with which token?".
@@ -3812,6 +3817,18 @@ async function handleUiMessage(msg, sender) {
       return btaskDraftFromPanel(msg);
     case 'btask_open':
       return btaskOpenClawser();
+    case 'rec_start':
+      return startRecording(msg.tabId);
+    case 'rec_status':
+      return { recording: publicRecording(await getRecording()) };
+    case 'rec_stop':
+      return stopRecording('You stopped the recording.');
+    case 'rec_remove':
+      return removeRecordedStep(msg.stepId);
+    case 'rec_discard':
+      return discardRecording();
+    case 'rec_send':
+      return sendRecording();
     case 'btask_show_tasks':
       return btaskShowTasks();
     case 'btask_sched_status':
@@ -3924,13 +3941,17 @@ async function focusTab(tabId) {
 }
 
 /** Send a validated draft to Clawser and bring that tab forward. */
-async function sendDraft({ kind, sources, origin }) {
+async function sendDraft({ kind, sources, origin, steps }) {
   const request = { type: 'clawser.btask.draft', kind, sources, origin };
+  if (steps) request.steps = steps;
   const r = await serializedDelivery(() => deliverToClawser(request, { open: true }));
   if (!r.connected) return { ok: false, opened: !!r.opened, error: 'Clawser did not respond. Open clawser and try again.' };
   if (r.error) return { ok: false, error: r.error };
   await focusTab(r.tabId);
-  return { ok: true, opened: !!r.opened };
+  const out = { ok: true, opened: !!r.opened };
+  // A clawser that takes recorded steps says how many it took; one that does not know the field ignores it.
+  if (steps) out.stepsTaken = Number.isInteger(r.result?.steps) ? r.result.steps : 0;
+  return out;
 }
 
 async function btaskDraftFromPanel(msg) {
@@ -4059,7 +4080,7 @@ async function clearNotice() {
   memoryNotice = null;
   try { await chrome.storage?.session?.remove(NOTICE_KEY); } catch { /* ignore */ }
   try {
-    await chrome.action?.setBadgeText({ text: '' });
+    await chrome.action?.setBadgeText({ text: recordingBadge ? 'REC' : '' });
     await chrome.action?.setTitle({ title: ACTION_DEFAULT_TITLE });
   } catch { /* ignore */ }
 }
@@ -4086,6 +4107,271 @@ async function btaskRetry() {
   }
   return r;
 }
+
+// ---- Recording the person's own page actions ----
+//
+// Opt-in per recording: it starts only from the side panel, for one tab the person picks, on a site they granted with
+// "interact" tools. recorder.js is injected into that tab's top frame while the recording is on, shows an indicator with a
+// Stop button there, and reports steps here. They are kept in chrome.storage.session (memory only, extension pages only)
+// until the person sends or discards them in the side panel. Nothing recorded here ever runs a step.
+
+const REC_MARKER = '__clawser_ext_rec__';
+const REC_KEY = 'btaskRecording';
+const REC_MAX_STEPS = 100; // clawser's own limit for a workflow
+const REC_MAX_TEXT = 120;
+const REC_MAX_VALUE = 2000;
+const REC_MAX_MS = 30 * 60000;
+/** A page load this soon after a recorded action is taken as its result; a later one as the person going to an address. */
+const REC_NAV_AFTER_STEP_MS = 5000;
+const REC_SECRET_PARAM = /token|session|secret|passw|pwd|signature|otp|jwt|credential|ticket|nonce|(^|[_.-])(code|sid|key|auth|sig|state)$|(api|access)key/i;
+
+let recordingBadge = false;
+let recordingChain = Promise.resolve();
+
+/** Changes to the recording run one at a time, so two quick steps cannot overwrite each other. */
+function withRecording(fn) {
+  const run = recordingChain.then(async () => fn(await getRecording()));
+  recordingChain = run.catch(() => {});
+  return run;
+}
+
+async function getRecording() {
+  const o = await chrome.storage.session.get(REC_KEY);
+  return o?.[REC_KEY] || null;
+}
+
+async function saveRecording(rec) {
+  if (rec) await chrome.storage.session.set({ [REC_KEY]: rec });
+  else await chrome.storage.session.remove(REC_KEY);
+  await showRecordingBadge(rec?.state === 'recording');
+}
+
+async function showRecordingBadge(on) {
+  if (on === recordingBadge && !on) return;
+  recordingBadge = on;
+  try {
+    const notice = on ? null : await getNotice();
+    await chrome.action?.setBadgeText({ text: on ? 'REC' : (notice ? (notice.kind === 'undelivered' ? '!' : 'i') : '') });
+    await chrome.action?.setTitle({ title: on ? 'Clawser is recording your actions in one tab' : (notice ? notice.message : ACTION_DEFAULT_TITLE) });
+  } catch { /* badge is best-effort; the page indicator and the side panel also show it */ }
+}
+
+function publicRecording(rec) {
+  if (!rec) return null;
+  return {
+    state: rec.state,
+    title: clampText(rec.title, BTASK_MAX_TITLE),
+    url: rec.url,
+    reason: rec.reason ? clampText(rec.reason, 300) : null,
+    skipped: rec.skipped,
+    steps: rec.steps.map((s) => ({ ...s })),
+  };
+}
+
+/** An address as a step may hold it: http(s), no credentials, no secret-looking parameters (a login link must not end up in a workflow). */
+function recordableUrl(value) {
+  const href = safeHttpUrl(value);
+  if (!href) return null;
+  const u = new URL(href);
+  u.username = '';
+  u.password = '';
+  for (const k of [...new Set([...u.searchParams.keys()])]) if (REC_SECRET_PARAM.test(k)) u.searchParams.delete(k);
+  const inHash = new URLSearchParams(u.hash.replace(/^#[^?=&]*\?|^#/, ''));
+  if ([...inHash.keys()].some((k) => REC_SECRET_PARAM.test(k))) u.hash = '';
+  return u.href;
+}
+
+/** Everything a page-side script reports is rebuilt here, field by field. Returns null for anything unusable. */
+function cleanRecordedStep(raw) {
+  if (!raw || typeof raw !== 'object' || !['click', 'fill', 'select'].includes(raw.type)) return null;
+  const usable = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]|\{\{/.test(v);
+  const step = { type: raw.type };
+  if (usable(raw.selector, BTASK_MAX_SELECTOR)) step.selector = raw.selector;
+  else if (raw.type === 'click' && usable(raw.text, REC_MAX_TEXT)) step.text = raw.text;
+  else return null;
+  // "{{" would be read as a workflow parameter, so such a value is left for the person to enter.
+  if (raw.type !== 'click' && typeof raw.value === 'string' && raw.value.length <= REC_MAX_VALUE && !raw.value.includes('{{')) step.value = raw.value;
+  return step;
+}
+
+function pushStep(rec, step) {
+  rec.seq += 1;
+  rec.steps.push({ id: rec.seq, ...step });
+}
+
+/** Add one reported step to `rec` (changed in place). */
+function addRecordedStep(rec, raw, now) {
+  const step = cleanRecordedStep(raw);
+  if (!step) { rec.skipped += 1; return; }
+  if (rec.navigated) {
+    // The step is on a page that had to load first.
+    rec.navigated = false;
+    if (step.selector && rec.steps.length < REC_MAX_STEPS) pushStep(rec, { type: 'wait', selector: step.selector });
+  }
+  const last = rec.steps[rec.steps.length - 1];
+  rec.lastStepAt = now;
+  if (last && step.type !== 'click' && last.type === step.type && last.selector === step.selector) { // corrected: keep the final value
+    if ('value' in step) last.value = step.value; else delete last.value;
+    return;
+  }
+  if (rec.steps.length < REC_MAX_STEPS) pushStep(rec, step);
+  if (rec.steps.length >= REC_MAX_STEPS) endRecording(rec, `The recording stopped at ${REC_MAX_STEPS} steps, the most a workflow can have.`);
+}
+
+function endRecording(rec, reason) {
+  if (rec.state !== 'recording') return;
+  rec.state = 'stopped';
+  rec.reason = reason;
+}
+
+async function removeRecorder(tabId) {
+  try { return await chrome.tabs.sendMessage(tabId, { type: REC_MARKER, action: 'teardown' }); } catch { return null; }
+}
+
+const injectRecorder = (tabId) => chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ['recorder.js'] });
+
+/** Why this address cannot be recorded, or null when it can. */
+async function recordingRefusal(url) {
+  if (!safeHttpUrl(url)) return 'Only http and https pages can be recorded.';
+  if (isClawserUrl(url, await getTrustedOrigins())) return 'Clawser itself cannot be recorded.';
+  if (!hasClass(url, await readSites(), 'interact')) return `Recording works only on a site you have granted with "interact" tools. Grant ${new URL(url).origin} in the extension's options page first.`;
+  return null;
+}
+
+async function startRecording(tabId) {
+  if (!Number.isInteger(tabId) || tabId < 0) throw new Error('Choose a tab');
+  const r = await withRecording(async (current) => {
+    if (current) return { ok: false, error: current.state === 'recording' ? 'A recording is already on. Stop it first.' : 'Send or discard the last recording first.' };
+    let tab;
+    try { tab = await chrome.tabs.get(tabId); } catch { return { ok: false, error: 'That tab is no longer open' }; }
+    const refusal = await recordingRefusal(tab.url);
+    if (refusal) return { ok: false, error: refusal };
+    const now = Date.now();
+    const url = recordableUrl(tab.url);
+    const rec = { state: 'recording', tabId, url, title: clampText(tab.title, BTASK_MAX_TITLE), startedAt: now, lastStepAt: 0, navigated: false, skipped: 0, seq: 0, reason: null, steps: [] };
+    pushStep(rec, { type: 'open', url });
+    await saveRecording(rec);
+    recordAudit({ timestamp: now, action: 'record_workflow', tabId, url: new URL(url).origin, success: true, error: null });
+    return { ok: true };
+  });
+  if (!r.ok) return r;
+  // Outside the queue: recorder.js asks this worker whether it may start, which also needs the queue.
+  try {
+    await injectRecorder(tabId);
+  } catch (e) {
+    await withRecording(() => saveRecording(null));
+    return { ok: false, error: `Could not record that page: ${e.message}` };
+  }
+  await focusTab(tabId);
+  return { ok: true };
+}
+
+async function stopRecording(reason) {
+  const rec = await getRecording();
+  if (!rec || rec.state !== 'recording') return { ok: true };
+  const last = await removeRecorder(rec.tabId); // text typed but not yet reported
+  await withRecording(async (cur) => {
+    if (!cur || cur.state !== 'recording' || cur.startedAt !== rec.startedAt) return;
+    if (last?.step) addRecordedStep(cur, last.step, Date.now());
+    endRecording(cur, reason);
+    await saveRecording(cur);
+  });
+  return { ok: true };
+}
+
+async function discardRecording() {
+  const rec = await getRecording();
+  if (rec?.state === 'recording') await removeRecorder(rec.tabId);
+  await withRecording(() => saveRecording(null));
+  return { ok: true };
+}
+
+async function removeRecordedStep(stepId) {
+  await withRecording(async (rec) => {
+    if (!rec) return;
+    rec.steps = rec.steps.filter((s) => s.id !== stepId);
+    await saveRecording(rec);
+  });
+  return { ok: true };
+}
+
+/** Hand the reviewed steps to clawser as a draft. They are kept until a clawser that understands them has them. */
+async function sendRecording() {
+  const rec = await getRecording();
+  if (!rec) return { ok: false, error: 'There is no recording to send' };
+  if (rec.state === 'recording') return { ok: false, error: 'Stop the recording first' };
+  if (rec.steps.length === 0) return { ok: false, error: 'There are no steps to send' };
+  const steps = rec.steps.map(({ id, ...step }) => step);
+  const source = { kind: 'tab', url: rec.url, title: rec.title, tabId: rec.tabId, capturedAt: new Date(rec.startedAt).toISOString() };
+  const r = await sendDraft({ kind: 'workflow', sources: [source], origin: 'sidepanel', steps });
+  if (r.ok && r.stepsTaken > 0) await withRecording(() => saveRecording(null));
+  return r;
+}
+
+/** A message from recorder.js. Accepted only from the top frame of the tab being recorded, on a page that may be recorded. */
+async function handleRecorderMessage(msg, sender) {
+  const no = { recording: false };
+  if (!sender || sender.id !== chrome.runtime.id || !Number.isInteger(sender.tab?.id) || (sender.frameId ?? 0) !== 0) return no;
+  if (await recordingRefusal(sender.url || sender.tab.url)) return no;
+  return withRecording(async (rec) => {
+    if (!rec || rec.state !== 'recording' || rec.tabId !== sender.tab.id) return no;
+    if (msg.action === 'hello') return { recording: true };
+    if (msg.action === 'skipped') rec.skipped += 1;
+    else if (msg.action === 'step') addRecordedStep(rec, msg.step, Date.now());
+    else if (msg.action === 'stop') {
+      if (msg.step) addRecordedStep(rec, msg.step, Date.now());
+      endRecording(rec, 'You stopped the recording on the page.');
+    } else return no;
+    await saveRecording(rec);
+    if (rec.state !== 'recording' && msg.action !== 'stop') await removeRecorder(rec.tabId);
+    return { recording: rec.state === 'recording' };
+  });
+}
+
+// Follow the recorded tab through page loads: the recorder is gone from the new page, so it is added again there if that site
+// may be recorded, and the recording ends if not.
+chrome.tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo?.status !== 'complete') return;
+  followRecordedTab(tabId, tab).catch((e) => console.warn('[clawser-ext] Recording could not follow the page:', e?.message));
+});
+
+async function followRecordedTab(tabId, tab) {
+  const known = await getRecording();
+  if (!known || known.state !== 'recording' || known.tabId !== tabId) return;
+  const current = tab?.url ? tab : await chrome.tabs.get(tabId);
+  const refusal = await recordingRefusal(current.url);
+  const go = await withRecording(async (rec) => {
+    if (!rec || rec.state !== 'recording' || rec.tabId !== tabId) return false;
+    if (refusal) {
+      endRecording(rec, 'The recording stopped because the tab went to a page that cannot be recorded. The steps up to there are kept.');
+    } else {
+      const now = Date.now();
+      const url = recordableUrl(current.url);
+      const last = rec.steps[rec.steps.length - 1];
+      if (rec.lastStepAt && now - rec.lastStepAt <= REC_NAV_AFTER_STEP_MS) rec.navigated = true;
+      else if (last?.type === 'open') last.url = url;
+      else if (rec.steps.length < REC_MAX_STEPS) { rec.navigated = false; pushStep(rec, { type: 'open', url }); }
+    }
+    await saveRecording(rec);
+    return !refusal;
+  });
+  if (go) await injectRecorder(tabId);
+}
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  withRecording(async (rec) => {
+    if (!rec || rec.state !== 'recording' || rec.tabId !== tabId) return;
+    endRecording(rec, 'The recording stopped because the tab was closed. The steps up to there are kept.');
+    await saveRecording(rec);
+  }).catch(() => {});
+});
+
+// A forgotten recording ends by itself (checked by the once-a-minute scheduler alarm).
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name !== SCHEDULER_ALARM_NAME) return;
+  const rec = await getRecording().catch(() => null);
+  if (rec?.state === 'recording' && Date.now() - rec.startedAt > REC_MAX_MS) await stopRecording('The recording stopped after 30 minutes.');
+});
 
 // ---- Context menus ----
 

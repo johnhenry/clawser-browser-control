@@ -18,7 +18,7 @@ Lets the right-click entries and the side panel work on the tab the person is lo
 
 scripting
 ---------
-Needed to run the extension's own page reader and input code in a tab: read the text, structure and form state of the page, and click, type, fill and scroll. Reading is the "read" class and acting is the "interact" class, both checked per site; password, payment and one-time-code fields are returned blank. The extension runs only its own packaged code this way, never code from a web page or a server.
+Needed to run the extension's own page reader and input code in a tab: read the text, structure and form state of the page, and click, type, fill and scroll. Reading is the "read" class and acting is the "interact" class, both checked per site; password, payment and one-time-code fields are returned blank. When you start "Record workflow" in the side panel, a packaged recorder runs in that one tab, with a notice and a Stop button on the page, and notes your own clicks and typing as draft steps; the values of such fields are not noted. The extension runs only its own packaged code this way, never code from a web page or a server.
 
 userScripts
 -----------
@@ -99,7 +99,7 @@ Lets the right-click entries and the side panel work on the tab the person is lo
 
 scripting
 ---------
-Needed to run the extension's own page reader and input code in a tab: read the text, structure and form state of the page, and click, type, fill and scroll. Reading is the "read" class and acting is the "interact" class, both checked per site; password, payment and one-time-code fields are returned blank. The extension runs only its own packaged code this way, never code from a web page or a server.
+Needed to run the extension's own page reader and input code in a tab: read the text, structure and form state of the page, and click, type, fill and scroll. Reading is the "read" class and acting is the "interact" class, both checked per site; password, payment and one-time-code fields are returned blank. When you start "Record workflow" in the side panel, a packaged recorder runs in that one tab, with a notice and a Stop button on the page, and notes your own clicks and typing as draft steps; the values of such fields are not noted. The extension runs only its own packaged code this way, never code from a web page or a server.
 
 userScripts
 -----------

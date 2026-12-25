@@ -438,3 +438,61 @@ describe('side panel: workflow tasks and their inbox entries', () => {
     assert.equal(buttons(p)[0], before);
   });
 });
+
+describe('side panel: recording a workflow', () => {
+  const steps = [{ id: 1, type: 'open', url: 'https://a.test/' }, { id: 2, type: 'fill', selector: '#q', value: 'tea' }, { id: 3, type: 'fill', selector: '#pw' }, { id: 4, type: 'click', selector: '#go' }];
+  const setup = async (rec, replies = {}) => {
+    const state = { rec };
+    const p = loadSidepanel({ tabs: TABS, respond: (m) => {
+      if (m.action === 'rec_status') return { result: { recording: state.rec } };
+      if (m.action in replies) return { result: replies[m.action](state, m) };
+      return connected(m);
+    } });
+    await p.tick(); await p.tick();
+    return { p, state };
+  };
+
+  it('is off until the person picks one tab and starts it', async () => {
+    const { p } = await setup(null, { rec_start: (s) => { s.rec = { state: 'recording', title: 'One', url: 'https://a.test/', reason: null, skipped: 0, steps: steps.slice(0, 1) }; return { ok: true }; } });
+    assert.equal(p.$('recording').hidden, true);
+    p.$('btn-record').click(); await p.tick();
+    assert.equal(p.$('btn-send').textContent, 'Start recording');
+    assert.match(p.$('picker-hint').textContent, /Passwords, payment details and one-time codes are never noted/);
+    assert.equal(p.sentMessages.some((m) => m.action === 'rec_start'), false);
+    p.$('btn-send').click(); await p.tick(); await p.tick();
+    assert.equal(p.sentMessages.find((m) => m.action === 'rec_start').tabId, 1);
+    assert.equal(p.sentMessages.some((m) => m.action === 'btask_draft'), false);
+    assert.equal(p.$('recording').hidden, false);
+    assert.equal(p.$('btn-rec-stop').hidden, false);
+    assert.equal(p.$('btn-rec-send').hidden, true);
+  });
+
+  it('a refusal is said in words and leaves the picker open', async () => {
+    const { p } = await setup(null, { rec_start: () => ({ ok: false, error: 'Grant https://a.test first.' }) });
+    p.$('btn-record').click(); await p.tick();
+    p.$('btn-send').click(); await p.tick(); await p.tick();
+    assert.match(p.$('status').textContent, /Grant https:\/\/a\.test first/);
+    assert.equal(p.$('picker').hidden, false);
+  });
+
+  it('after stopping, every step can be read and removed before anything is sent', async () => {
+    const rec = { state: 'stopped', title: 'One', url: 'https://a.test/', reason: 'You stopped the recording.', skipped: 1, steps };
+    const { p } = await setup(rec, { rec_remove: (s, m) => { s.rec = { ...s.rec, steps: s.rec.steps.filter((x) => x.id !== m.stepId) }; return { ok: true }; } });
+    const text = p.$('rec-steps').textContent;
+    assert.match(text, /Fill #q with "tea"/);
+    assert.match(text, /Fill #pw with a value you enter in clawser \(not recorded\)/);
+    assert.match(p.$('rec-state').textContent, /Nothing has been sent yet/);
+    assert.match(p.$('rec-skipped').textContent, /1 action was not recorded/);
+    p.$('rec-steps').find((e) => e.tagName === 'BUTTON')[1].click(); await p.tick(); await p.tick();
+    assert.equal(p.$('rec-steps').children.length, 3);
+    assert.doesNotMatch(p.$('rec-steps').textContent, /tea/);
+  });
+
+  it('says so when this clawser cannot take the steps, and keeps them', async () => {
+    const rec = { state: 'stopped', title: 'One', url: 'https://a.test/', reason: null, skipped: 0, steps };
+    const { p } = await setup(rec, { rec_send: () => ({ ok: true, stepsTaken: 0 }) });
+    p.$('btn-rec-send').click(); await p.tick(); await p.tick();
+    assert.match(p.$('status').textContent, /cannot take recorded steps yet/);
+    assert.equal(p.$('rec-steps').children.length, 4);
+  });
+});

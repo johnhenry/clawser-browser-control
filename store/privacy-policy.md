@@ -1,6 +1,6 @@
 # Clawser Browser Control — Privacy Policy
 
-**Last updated:** November 25, 2026 (version 0.6.0)
+**Last updated:** December 24, 2026 (for the version after 0.6.0)
 
 ## Overview
 
@@ -27,13 +27,14 @@ The extension requires browser permissions to provide its functionality. When ac
 - **Cookies** — to relay authentication state to the agent when requested
 - **Network requests** — to monitor page network activity when requested
 - **Browser-task drafts** — when you use the side panel or a right-click entry, the page title, URL, and (for a section) a selector and a short text hint of at most 120 characters are sent to your own Clawser tab as a draft. Nothing runs until you confirm it in Clawser
+- **Recorded workflow steps** — only when you press "Record workflow" in the side panel, pick a tab and start the recording. While it is on (the page, the toolbar icon and the side panel all show it), the extension notes your clicks, the text you type and the options you choose in that one tab. The contents of password, payment, one-time-code and similar fields are not recorded. A secret typed into a field that does not look like one can be recorded, so check the listed steps before you send them. The steps stay in the browser's memory until you send them to your own Clawser tab or discard them
 - **WebMCP tools** — the names, descriptions and schemas of tools a web page registers on `document.modelContext`, and the result of a tool call, only when the local Clawser workspace asks for them
 
 All accessed data is processed locally and communicated only to the Clawser workspace running on your local machine (localhost).
 
 ## Storage
 
-The extension uses `chrome.storage.local` to persist configuration settings. No personal data is stored.
+The extension uses `chrome.storage.local` to persist configuration settings. No personal data is stored. A workflow recording is kept only in memory (`chrome.storage.session`) and is gone when you discard it, when Clawser has taken it, or when the browser closes.
 
 ## Communication
 
@@ -47,7 +48,7 @@ The extension can only work on a site you have granted, by exact origin, in its 
 |---|---|
 | `tabs` | List, open, navigate and close tabs; a tab is listed only for a granted site, by origin |
 | `activeTab` | Work on the tab you are looking at when you use the menu or side panel |
-| `scripting` | Run the extension's own packaged reader and input code in a granted tab (read, interact classes) |
+| `scripting` | Run the extension's own packaged reader and input code in a granted tab (read, interact classes), and the workflow recorder in the one tab you started it for |
 | `userScripts` | Run a script you wrote in Clawser, only after you switch it on for that page |
 | `webRequest` | Observe request metadata (no credentials, query values, headers or bodies) on a granted tab that allows the sensitive class |
 | `cookies` | Off by default; only when you switch it on for one paired page |
