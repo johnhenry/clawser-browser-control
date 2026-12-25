@@ -111,7 +111,7 @@ export function makeFakeIndexedDB(store = new Map()) {
 }
 
 export function loadBackground(chromeOverrides = {}, opts = {}) {
-  const hooks = { listener: null, alarmListener: null, installedListener: null, startupListener: null, menuListener: null, tabUpdatedListeners: new Set(), webRequestCompleted: [] };
+  const hooks = { listener: null, alarmListeners: [], installedListener: null, startupListener: null, menuListener: null, tabUpdatedListeners: new Set(), webRequestCompleted: [] };
   const menusCreated = []; // chrome.contextMenus.create() props, in order
   const registered = []; // chrome.scripting.registerContentScripts() entries currently registered
   const localStore = { ...(opts.storage || {}) }; // chrome.storage.local backing object
@@ -141,7 +141,7 @@ export function loadBackground(chromeOverrides = {}, opts = {}) {
     },
     alarms: {
       create: () => {},
-      onAlarm: { addListener: (fn) => { hooks.alarmListener = fn; } },
+      onAlarm: { addListener: (fn) => { hooks.alarmListeners.push(fn); } },
     },
     tabs: {
       query: async () => [{ id: 1, url: 'https://example.com', active: true }],
@@ -230,6 +230,7 @@ export function loadBackground(chromeOverrides = {}, opts = {}) {
     console,
     indexedDB: fakeIndexedDB,
     URL,
+    URLSearchParams,
     fetch: fetchImpl,
     setTimeout: opts.setTimeoutImpl || setTimeout,
     clearTimeout,
@@ -296,7 +297,7 @@ export function loadBackground(chromeOverrides = {}, opts = {}) {
 
   /** Fire the scheduler alarm as chrome.alarms would. */
   function fireAlarm() {
-    return hooks.alarmListener({ name: 'clawser-scheduler' });
+    return Promise.all(hooks.alarmListeners.map((fn) => fn({ name: 'clawser-scheduler' })));
   }
 
   /** Simulate a message from an extension page (side panel / options). */

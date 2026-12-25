@@ -94,10 +94,9 @@ describe('sidepanel.html content', () => {
   it('offers the four entry actions', () => {
     for (const label of ['Compare tabs', 'Extract data', 'Watch page', 'Create workflow']) assert.ok(html.includes(label), label);
   });
-  it('says plainly that only Create workflow is not available yet', () => {
-    assert.equal((html.match(/Coming in a later release/g) || []).length, 1);
-    assert.match(html, /id="btn-workflow"[^>]*aria-disabled="true"/);
-    assert.doesNotMatch(html, /id="btn-watch"[^>]*aria-disabled/);
+  it('all four actions are available', () => {
+    assert.doesNotMatch(html, /later release/i);
+    for (const id of ['btn-compare', 'btn-extract', 'btn-watch', 'btn-workflow']) assert.doesNotMatch(html, new RegExp(`id="${id}"[^>]*aria-disabled`), id);
   });
   it('has sections for tasks and inbox and last run', () => {
     assert.match(html, /id="task-list"/);

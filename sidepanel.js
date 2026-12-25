@@ -32,9 +32,24 @@
       min: 1,
       multiple: false,
     },
+    workflow: {
+      title: 'Create workflow',
+      legend: 'Open tabs (choose one)',
+      hint: 'Choose the page the workflow starts on. Clawser opens the workflow editor with that page as the first step. You add the other steps and review them there before anything is saved or run.',
+      min: 1,
+      multiple: false,
+    },
+    record: {
+      title: 'Record workflow',
+      legend: 'Open tabs (choose one)',
+      hint: 'While recording is on, your clicks, the text you type and the options you choose in this one tab are noted as steps, and the page shows that it is on. Passwords, payment details and one-time codes are never noted. Nothing leaves the extension until you check the steps here and send them to clawser.',
+      min: 1,
+      multiple: false,
+      submit: 'Start recording',
+    },
   };
 
-  const RETURN_FOCUS = { compare: 'btn-compare', extract: 'btn-extract', watch: 'btn-watch' };
+  const RETURN_FOCUS = { record: 'btn-record', compare: 'btn-compare', extract: 'btn-extract', watch: 'btn-watch', workflow: 'btn-workflow' };
 
   const KIND_LABELS = {
     change: 'Change detected',
@@ -54,11 +69,12 @@
     draft: 'Draft',
   };
 
-  let mode = null;               // 'compare' | 'extract' | null (picker closed)
+  let mode = null;               // a PICKERS key, or null (picker closed)
   let openTabs = [];             // http(s) tabs offered in the picker
   let selected = [];             // tab ids, in the order chosen
   let refreshSeq = 0;            // ignore out-of-date refresh replies
   let sending = false;
+  let shownInbox = null;         // JSON of the inbox entries on screen, null when the list is empty
 
   function say(text) { $('status').textContent = text; }
 
@@ -87,13 +103,18 @@
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
   }
 
+  function clearInbox() {
+    shownInbox = null;
+    $('inbox-list').replaceChildren();
+  }
+
   function renderDisconnected() {
     $('tasks-state').textContent = 'Open clawser to see your tasks.';
     $('inbox-state').textContent = 'Open clawser to see your inbox.';
     $('last-run').textContent = 'Last run status is unavailable until clawser is open.';
     $('btn-open-clawser').hidden = false;
     $('task-list').replaceChildren();
-    $('inbox-list').replaceChildren();
+    clearInbox();
   }
 
   function renderTasks(res) {
@@ -132,7 +153,7 @@
   function renderInbox(res) {
     if (res.error) {
       $('inbox-state').textContent = `Clawser could not read your inbox: ${res.error}`;
-      $('inbox-list').replaceChildren();
+      clearInbox();
       return;
     }
     const notes = res.notifications || [];
@@ -143,12 +164,32 @@
     if (changes) parts.push(`${changes} ${changes === 1 ? 'change' : 'changes'}`);
     if (attention) parts.push(`${attention} needs attention`);
     $('inbox-state').textContent = notes.length ? `${parts.join(', ')}.` : 'Your inbox is empty.';
+    // Entries hold a button: rebuild only when they changed, so the periodic refresh does not drop keyboard focus.
+    const key = JSON.stringify(notes);
+    if (key === shownInbox) return;
+    shownInbox = key;
     $('inbox-list').replaceChildren(...notes.map((n) => {
       const label = KIND_LABELS[n.kind];
-      return make('li', { class: n.read ? 'note' : 'note unread' },
+      const li = make('li', { class: n.read ? 'note' : 'note unread' },
         make('span', { class: 'title', text: label ? `${label}: ${n.title || '(no title)'}` : (n.title || '(no title)') }),
         make('span', { class: 'meta', text: [n.body, when(n.at)].filter(Boolean).join(' - ') }));
+      if (n.runId) {
+        const open = make('button', { type: 'button', 'aria-label': `See the run in clawser: ${n.title || '(no title)'}`, text: 'See the run in clawser' });
+        open.addEventListener('click', showTasks);
+        li.appendChild(open);
+      }
+      return li;
     }));
+  }
+
+  /** Clawser has no address for a single run yet, so this opens its Browser tasks page, where the inbox opens the run. */
+  async function showTasks() {
+    try {
+      const r = await call('btask_show_tasks');
+      say(r && r.opened ? 'Opening clawser...' : 'Clawser is showing your browser tasks. Open the run from its inbox.');
+    } catch (e) {
+      say(`Could not open clawser: ${e.message}`);
+    }
   }
 
   async function refreshNotice() {
@@ -174,6 +215,7 @@
   async function refresh() {
     refreshNotice();
     refreshSchedulerStatus();
+    refreshRecording();
     const seq = ++refreshSeq;
     let list;
     let inbox;
@@ -190,7 +232,7 @@
     if (list.connected) renderTasks(list);
     else { $('tasks-state').textContent = 'Open clawser to see your tasks.'; $('task-list').replaceChildren(); }
     if (inbox.connected) renderInbox(inbox);
-    else { $('inbox-state').textContent = 'Open clawser to see your inbox.'; $('inbox-list').replaceChildren(); }
+    else { $('inbox-state').textContent = 'Open clawser to see your inbox.'; clearInbox(); }
   }
 
   // ── Tab picker ─────────────────────────────────────────────────
@@ -260,7 +302,7 @@
     try {
       const tabs = await chrome.tabs.query({});
       openTabs = tabs.filter((t) => typeof t.url === 'string' && /^https?:\/\//i.test(t.url) && Number.isInteger(t.id));
-      if (kind === 'extract' || kind === 'watch') {
+      if (!cfg.multiple) {
         const active = openTabs.find((t) => t.active && t.lastFocusedWindow) || openTabs.find((t) => t.active);
         if (active) selected = [active.id];
       }
@@ -268,11 +310,12 @@
       openTabs = [];
       say(`Could not list tabs: ${e.message}`);
     }
+    $('btn-send').textContent = cfg.submit || 'Send draft to clawser';
     $('picker').hidden = false;
     buildOptions();
     renderPicker();
     $('picker-title').focus();
-    say(`${cfg.title}: choose ${cfg.multiple ? 'two or more tabs' : 'a tab'}, then send the draft to clawser.`);
+    say(`${cfg.title}: choose ${cfg.multiple ? 'two or more tabs' : 'a tab'}, then ${cfg.submit ? cfg.submit.toLowerCase() : 'send the draft to clawser'}.`);
   }
 
   function closePicker(returnFocusTo) {
@@ -289,6 +332,7 @@
       say(`Choose ${cfg.multiple ? `at least ${cfg.min} tabs` : 'a tab'} first.`);
       return;
     }
+    if (mode === 'record') { await startRecording(); return; }
     sending = true;
     renderPicker();
     say('Sending the draft to clawser...');
@@ -310,12 +354,95 @@
     }
   }
 
+  // ── Recording ──────────────────────────────────────────────────
+
+  let shownRecording = null; // JSON of the recording on screen
+
+  function describeStep(s) {
+    const where = s.selector ? s.selector : `"${s.text}"`;
+    if (s.type === 'open') return `Open ${s.url}`;
+    if (s.type === 'wait') return `Wait for ${where}`;
+    if (s.type === 'click') return `Click ${where}`;
+    const value = 'value' in s ? `"${s.value}"` : 'a value you enter in clawser (not recorded)';
+    return s.type === 'select' ? `Choose ${value} in ${where}` : `Fill ${where} with ${value}`;
+  }
+
+  async function refreshRecording() {
+    let rec = null;
+    try { rec = (await call('rec_status')).recording ?? null; } catch { return; }
+    const key = JSON.stringify(rec);
+    if (key === shownRecording) return;
+    shownRecording = key;
+    $('recording').hidden = !rec;
+    if (!rec) { $('rec-steps').replaceChildren(); return; }
+    const on = rec.state === 'recording';
+    $('rec-h').textContent = on ? 'Recording is on' : 'Recorded steps';
+    $('rec-state').textContent = on
+      ? `Recording your actions in "${rec.title || rec.url}".`
+      : `${rec.reason || 'Stopped.'} Check the steps, remove any you do not want, then send them. Nothing has been sent yet.`;
+    $('rec-skipped').hidden = !rec.skipped;
+    $('rec-skipped').textContent = rec.skipped ? `${rec.skipped} ${rec.skipped === 1 ? 'action was' : 'actions were'} not recorded: the extension could not point at the element, or it could have been a code or a file.` : '';
+    $('btn-rec-stop').hidden = !on;
+    $('btn-rec-send').hidden = on;
+    $('rec-steps').replaceChildren(...rec.steps.map((s) => {
+      const text = describeStep(s);
+      const li = make('li', {}, make('span', { text: `${text} ` }));
+      if (!on) {
+        const rm = make('button', { type: 'button', 'aria-label': `Remove step: ${text}`, text: 'Remove' });
+        rm.addEventListener('click', () => recordingAction('rec_remove', { stepId: s.id }, 'Step removed.', 'rec-h'));
+        li.appendChild(rm);
+      }
+      return li;
+    }));
+  }
+
+  async function recordingAction(action, extra, done, focusId) {
+    try {
+      const r = await call(action, extra);
+      if (r && r.ok === false) { say(r.error || 'That did not work.'); return false; }
+      say(done);
+    } catch (e) { say(`That did not work: ${e.message}`); return false; }
+    await refreshRecording();
+    if (focusId) $(focusId).focus();
+    return true;
+  }
+
+  async function startRecording() {
+    sending = true;
+    renderPicker();
+    const ok = await recordingAction('rec_start', { tabId: selected[0] }, 'Recording is on. Do the steps in the page, then stop the recording.');
+    sending = false;
+    if (ok) { closePicker(); $('rec-h').focus(); } else if (mode) renderPicker();
+  }
+
+  async function sendRecording() {
+    if (sending) return;
+    sending = true;
+    say('Sending the steps to clawser...');
+    try {
+      const r = await call('rec_send');
+      if (!r.ok) say(`The draft was not delivered: ${r.error || 'unknown error'}`);
+      else if (r.stepsTaken > 0) { say(`Clawser has your draft with ${r.stepsTaken} ${r.stepsTaken === 1 ? 'step' : 'steps'}. Review it there before you save it.`); $('btn-record').focus(); }
+      else say('Clawser opened a new workflow, but this version of clawser cannot take recorded steps yet. They are still listed here, so you can enter them by hand or send them again after clawser is updated.');
+    } catch (e) {
+      say(`The draft was not delivered: ${e.message}`);
+    } finally {
+      sending = false;
+    }
+    await refreshRecording();
+  }
+
   // ── Wiring ─────────────────────────────────────────────────────
 
   $('btn-compare').addEventListener('click', () => openPicker('compare'));
   $('btn-extract').addEventListener('click', () => openPicker('extract'));
   $('btn-watch').addEventListener('click', () => openPicker('watch'));
-  $('btn-workflow').addEventListener('click', () => say('Coming in a later release.'));
+  $('btn-workflow').addEventListener('click', () => openPicker('workflow'));
+  $('btn-record').addEventListener('click', () => openPicker('record'));
+  $('btn-rec-stop').addEventListener('click', () => recordingAction('rec_stop', {}, 'Recording stopped. Check the steps below.', 'rec-h'));
+  $('btn-rec-send').addEventListener('click', sendRecording);
+  $('btn-rec-discard').addEventListener('click', () => recordingAction('rec_discard', {}, 'Recording discarded.', 'btn-record'));
+  chrome.storage?.onChanged?.addListener((changes, area) => { if (area === 'session' && 'btaskRecording' in changes) refreshRecording(); });
   $('btn-send').addEventListener('click', () => {
     if ($('btn-send').getAttribute('aria-disabled') === 'true') {
       const cfg = PICKERS[mode];
