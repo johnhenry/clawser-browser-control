@@ -16,7 +16,7 @@ class El {
     for (const k of kids) this.appendChild(k);
   }
   get id() { return this.attrs.id || ''; }
-  get type() { return this.tagName === 'INPUT' ? (this.attrs.type || 'text') : undefined; }
+  get type() { return this.tagName === 'INPUT' ? (this.attrs.type || 'text') : this.tagName === 'BUTTON' ? (this.attrs.type || 'submit') : undefined; }
   get parentNode() { return this.parentElement; }
   get textContent() { return this._text + this.children.map((c) => c.textContent).join(''); }
   set textContent(v) { this._text = v; }
@@ -28,6 +28,7 @@ class El {
   addEventListener(t, fn) { this.listeners[t] = fn; }
   attachShadow() { this.shadow = new El('shadow'); return this.shadow; }
   closest() { for (let n = this; n; n = n.parentElement) if (['A', 'BUTTON', 'INPUT', 'LABEL', 'SUMMARY'].includes(n.tagName) || n.attrs.role) return n; return null; }
+  querySelectorAll(sel) { const tags = sel.toUpperCase().split(', '); return this.all().filter((n) => tags.includes(n.tagName)); } // tag lists only
   all() { return this.children.flatMap((c) => [c, ...c.all()]); }
 }
 const el = (...a) => new El(...a);
@@ -35,7 +36,7 @@ const el = (...a) => new El(...a);
 async function boot(kids, { recording = true, reply = { recording: true } } = {}) {
   const body = el('body', {}, kids);
   const html = el('html', {}, [body]);
-  const sent = []; const win = {}; let onMessage = null; const intervals = [];
+  const sent = []; const win = {}; let onMessage = null; const intervals = []; const timers = new Map();
   const match = (n, sel) => {
     let m;
     if ((m = /^#(.+)$/.exec(sel))) return n.id === m[1];
@@ -49,16 +50,18 @@ async function boot(kids, { recording = true, reply = { recording: true } } = {}
   };
   const window = { addEventListener: (t, fn) => { win[t] = fn; }, removeEventListener: (t) => { delete win[t]; } };
   vm.runInContext(SRC, vm.createContext({
-    window, setInterval: (fn) => { intervals.push(fn); return 1; }, clearInterval() {},
+    window, setInterval: (fn) => { intervals.push(fn); return 1; }, clearInterval() {}, setTimeout: (fn) => { timers.set(timers.size + 1, fn); return timers.size; }, clearTimeout: (id) => { timers.delete(id); },
     document: { documentElement: html, createElement: (t) => el(t), querySelectorAll: query, getElementById: (id) => html.all().find((n) => n.id === id) || null },
     chrome: { runtime: { id: 'ext', sendMessage: async (m) => { sent.push(m); return m.action === 'hello' && sent.length === 1 ? { recording } : reply; }, onMessage: { addListener: (fn) => { onMessage = fn; }, removeListener: () => { onMessage = null; } } } },
   }));
   await tick();
   const fire = (type, target, extra = {}) => win[type]?.({ isTrusted: true, target, composedPath: () => [target], ...extra });
   const typeIn = (node, value) => { fire('focusin', node); node.value = value; fire('input', node); fire('change', node); };
+  const later = () => { for (const [id, fn] of [...timers]) { timers.delete(id); fn(); } };
+  const count = (action) => sent.filter((m) => m.action === action).length;
   const steps = () => plain(sent.filter((m) => m.action === 'step').map((m) => m.step));
   const host = () => html.children.find((c) => c.shadow);
-  return { html, body, sent, win, window, fire, typeIn, steps, host, intervals, message: (m, sender = { id: 'ext' }) => { let r; onMessage?.(m, sender, (x) => { r = x; }); return r; } };
+  return { html, body, sent, win, window, fire, typeIn, later, count, steps, host, intervals, message: (m, sender = { id: 'ext' }) => { let r; onMessage?.(m, sender, (x) => { r = x; }); return r; } };
 }
 
 describe('recorder: nothing happens unless this tab is being recorded', () => {
@@ -108,6 +111,72 @@ describe('recorder: ordinary steps', () => {
     const p = await boot([ed]);
     p.fire('input', ed); p.fire('focusout', ed);
     assert.deepEqual(p.steps(), [{ type: 'fill', selector: '#ed' }]);
+  });
+});
+
+describe('recorder: the Enter key', () => {
+  const enter = { key: 'Enter' };
+  const setup = async (kids) => {
+    const field = el('input', { id: 'q' }); const form = el('form', {}, [field, ...kids]); field.form = form;
+    const p = await boot([form]);
+    p.fire('focusin', field); field.value = 'tea'; p.fire('input', field);
+    return { field, p };
+  };
+  it('reports the text before the page can empty the field, and that no step stands for the key', async () => {
+    const { field, p } = await setup([]);
+    p.fire('keydown', field, enter);
+    field.value = ''; p.fire('change', field);
+    assert.deepEqual(p.steps(), [{ type: 'fill', selector: '#q', value: 'tea' }]);
+    assert.equal(p.count('skipped'), 1);
+  });
+  it('is the click on the submit button when the browser makes one', async () => {
+    const btn = el('button', { id: 'go' });
+    const { field, p } = await setup([btn]);
+    p.fire('keydown', field, enter); p.fire('change', field); p.fire('click', btn);
+    p.later();
+    assert.deepEqual(p.steps().at(-1), { type: 'click', selector: '#go' });
+    assert.equal(p.steps()[0].value, 'tea');
+    assert.equal(p.count('skipped'), 0);
+  });
+  it('is not recorded when the page handles it itself, or the submit button is disabled', async () => {
+    const { field, p } = await setup([el('button', { type: 'button' }), el('button', { id: 'go' })]);
+    p.fire('keydown', field, enter);
+    assert.equal(p.count('skipped'), 0);
+    p.later();
+    assert.equal(p.count('skipped'), 1);
+    const off = el('button', { id: 'go' }); off.disabled = true;
+    const b = await setup([off]);
+    b.p.fire('keydown', b.field, enter);
+    assert.equal(b.p.count('skipped'), 1);
+  });
+  it('other keys, page-made keys, text being composed and a multi-line field are left alone', async () => {
+    const { field, p } = await setup([]);
+    for (const x of [{ key: 'a' }, { ...enter, isTrusted: false }, { ...enter, isComposing: true }]) p.fire('keydown', field, x);
+    const area = el('textarea', { id: 't' }); p.body.appendChild(area); p.fire('keydown', area, enter);
+    assert.equal(p.sent.length, 1, 'only the hello');
+  });
+  it('a field emptied by the person after Enter is reported empty', async () => {
+    const { field, p } = await setup([]);
+    p.fire('keydown', field, enter);
+    field.value = ''; p.fire('input', field); p.fire('change', field);
+    assert.equal(p.steps().at(-1).value, '');
+  });
+  it('a secret stays secret', async () => {
+    const f = el('input', { id: 'pw', type: 'password' });
+    const p = await boot([f]);
+    f.value = 'hunter22'; p.fire('input', f); p.fire('keydown', f, enter);
+    assert.deepEqual(p.steps(), [{ type: 'fill', selector: '#pw' }]);
+  });
+});
+
+describe('recorder: the same page or another one', () => {
+  it('answers a ping while it records, and reports a page that came back', async () => {
+    const p = await boot([]);
+    assert.deepEqual(plain(p.message({ type: '__clawser_ext_rec__', action: 'ping' })), { recording: true });
+    p.win.pageshow({ persisted: false });
+    assert.equal(p.count('back'), 0);
+    p.win.pageshow({ persisted: true });
+    assert.equal(p.count('back'), 1);
   });
 });
 

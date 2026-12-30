@@ -381,7 +381,7 @@
       ? `Recording your actions in "${rec.title || rec.url}".`
       : `${rec.reason || 'Stopped.'} Check the steps, remove any you do not want, then send them. Nothing has been sent yet.`;
     $('rec-skipped').hidden = !rec.skipped;
-    $('rec-skipped').textContent = rec.skipped ? `${rec.skipped} ${rec.skipped === 1 ? 'action was' : 'actions were'} not recorded: the extension could not point at the element, or it could have been a code or a file.` : '';
+    $('rec-skipped').textContent = rec.skipped ? `${rec.skipped} ${rec.skipped === 1 ? 'action was' : 'actions were'} not recorded: the extension could not point at the element, it was the Enter key, or it could have been a code or a file.` : '';
     $('btn-rec-stop').hidden = !on;
     $('btn-rec-send').hidden = on;
     $('rec-steps').replaceChildren(...rec.steps.map((s) => {
@@ -422,6 +422,7 @@
     try {
       const r = await call('rec_send');
       if (!r.ok) say(`The draft was not delivered: ${r.error || 'unknown error'}`);
+      else if (r.stepsTaken > 0 && r.stepsTaken < r.stepsSent) say(`Clawser took only ${r.stepsTaken} of the ${r.stepsSent} steps. All of them are still listed here, so you can compare and add the missing ones by hand.`);
       else if (r.stepsTaken > 0) { say(`Clawser has your draft with ${r.stepsTaken} ${r.stepsTaken === 1 ? 'step' : 'steps'}. Review it there before you save it.`); $('btn-record').focus(); }
       else say('Clawser opened a new workflow, but this version of clawser cannot take recorded steps yet. They are still listed here, so you can enter them by hand or send them again after clawser is updated.');
     } catch (e) {

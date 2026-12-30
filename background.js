@@ -4070,19 +4070,23 @@ async function getNotice() {
 async function setNotice(notice) {
   memoryNotice = notice;
   try { await chrome.storage?.session?.set({ [NOTICE_KEY]: notice }); } catch { /* memory copy remains */ }
-  try {
-    await chrome.action?.setBadgeText({ text: notice.kind === 'undelivered' ? '!' : 'i' });
-    await chrome.action?.setTitle({ title: notice.message });
-  } catch { /* badge is best-effort */ }
+  await updateBadge();
 }
 
 async function clearNotice() {
   memoryNotice = null;
   try { await chrome.storage?.session?.remove(NOTICE_KEY); } catch { /* ignore */ }
+  await updateBadge();
+}
+
+/** Toolbar badge and title, always from what is stored (this worker may have been restarted): a running recording comes before a notice. */
+async function updateBadge() {
   try {
-    await chrome.action?.setBadgeText({ text: recordingBadge ? 'REC' : '' });
-    await chrome.action?.setTitle({ title: ACTION_DEFAULT_TITLE });
-  } catch { /* ignore */ }
+    const notice = await getNotice();
+    const recording = (await getRecording().catch(() => null))?.state === 'recording';
+    await chrome.action?.setBadgeText({ text: recording ? 'REC' : (notice ? (notice.kind === 'undelivered' ? '!' : 'i') : '') });
+    await chrome.action?.setTitle({ title: recording ? 'Clawser is recording your actions in one tab' : (notice ? notice.message : ACTION_DEFAULT_TITLE) });
+  } catch { /* badge is best-effort; the side panel and the recorded page also show it */ }
 }
 
 function publicNotice(n) {
@@ -4125,7 +4129,6 @@ const REC_MAX_MS = 30 * 60000;
 const REC_NAV_AFTER_STEP_MS = 5000;
 const REC_SECRET_PARAM = /token|session|secret|passw|pwd|signature|otp|jwt|credential|ticket|nonce|(^|[_.-])(code|sid|key|auth|sig|state)$|(api|access)key/i;
 
-let recordingBadge = false;
 let recordingChain = Promise.resolve();
 
 /** Changes to the recording run one at a time, so two quick steps cannot overwrite each other. */
@@ -4143,17 +4146,7 @@ async function getRecording() {
 async function saveRecording(rec) {
   if (rec) await chrome.storage.session.set({ [REC_KEY]: rec });
   else await chrome.storage.session.remove(REC_KEY);
-  await showRecordingBadge(rec?.state === 'recording');
-}
-
-async function showRecordingBadge(on) {
-  if (on === recordingBadge && !on) return;
-  recordingBadge = on;
-  try {
-    const notice = on ? null : await getNotice();
-    await chrome.action?.setBadgeText({ text: on ? 'REC' : (notice ? (notice.kind === 'undelivered' ? '!' : 'i') : '') });
-    await chrome.action?.setTitle({ title: on ? 'Clawser is recording your actions in one tab' : (notice ? notice.message : ACTION_DEFAULT_TITLE) });
-  } catch { /* badge is best-effort; the page indicator and the side panel also show it */ }
+  await updateBadge();
 }
 
 function publicRecording(rec) {
@@ -4295,7 +4288,7 @@ async function removeRecordedStep(stepId) {
   return { ok: true };
 }
 
-/** Hand the reviewed steps to clawser as a draft. They are kept until a clawser that understands them has them. */
+/** Hand the reviewed steps to clawser as a draft. They are kept until clawser says it took all of them. */
 async function sendRecording() {
   const rec = await getRecording();
   if (!rec) return { ok: false, error: 'There is no recording to send' };
@@ -4304,7 +4297,8 @@ async function sendRecording() {
   const steps = rec.steps.map(({ id, ...step }) => step);
   const source = { kind: 'tab', url: rec.url, title: rec.title, tabId: rec.tabId, capturedAt: new Date(rec.startedAt).toISOString() };
   const r = await sendDraft({ kind: 'workflow', sources: [source], origin: 'sidepanel', steps });
-  if (r.ok && r.stepsTaken > 0) await withRecording(() => saveRecording(null));
+  if (r.ok) r.stepsSent = steps.length;
+  if (r.ok && r.stepsTaken >= steps.length) await withRecording(() => saveRecording(null));
   return r;
 }
 
@@ -4318,6 +4312,7 @@ async function handleRecorderMessage(msg, sender) {
     if (msg.action === 'hello') return { recording: true };
     if (msg.action === 'skipped') rec.skipped += 1;
     else if (msg.action === 'step') addRecordedStep(rec, msg.step, Date.now());
+    else if (msg.action === 'back') recordPageLoad(rec, sender.url || sender.tab.url, Date.now());
     else if (msg.action === 'stop') {
       if (msg.step) addRecordedStep(rec, msg.step, Date.now());
       endRecording(rec, 'You stopped the recording on the page.');
@@ -4326,6 +4321,17 @@ async function handleRecorderMessage(msg, sender) {
     if (rec.state !== 'recording' && msg.action !== 'stop') await removeRecorder(rec.tabId);
     return { recording: rec.state === 'recording' };
   });
+}
+
+const followsStep = (rec, now) => rec.lastStepAt > 0 && now - rec.lastStepAt <= REC_NAV_AFTER_STEP_MS;
+
+/** The recorded tab shows another page: the result of the last action, or an address the person went to. */
+function recordPageLoad(rec, address, now) {
+  const url = recordableUrl(address);
+  const last = rec.steps[rec.steps.length - 1];
+  if (followsStep(rec, now)) rec.navigated = true;
+  else if (last?.type === 'open') last.url = url;
+  else if (rec.steps.length < REC_MAX_STEPS) { rec.navigated = false; pushStep(rec, { type: 'open', url }); }
 }
 
 // Follow the recorded tab through page loads: the recorder is gone from the new page, so it is added again there if that site
@@ -4340,20 +4346,22 @@ async function followRecordedTab(tabId, tab) {
   if (!known || known.state !== 'recording' || known.tabId !== tabId) return;
   const current = tab?.url ? tab : await chrome.tabs.get(tabId);
   const refusal = await recordingRefusal(current.url);
+  // A recorder that still answers means the same page: it only changed its address itself (history.pushState, a #link). That is
+  // no "open" step; right after an action the next step still waits for its element. A page that comes back from the Back button's
+  // cache also still has its recorder, which reports it ('back').
+  const samePage = !refusal && (await chrome.tabs.sendMessage(tabId, { type: REC_MARKER, action: 'ping' }, { frameId: 0 }).catch(() => null))?.recording === true;
   const go = await withRecording(async (rec) => {
     if (!rec || rec.state !== 'recording' || rec.tabId !== tabId) return false;
     if (refusal) {
       endRecording(rec, 'The recording stopped because the tab went to a page that cannot be recorded. The steps up to there are kept.');
+    } else if (samePage) {
+      if (!followsStep(rec, Date.now())) return false;
+      rec.navigated = true;
     } else {
-      const now = Date.now();
-      const url = recordableUrl(current.url);
-      const last = rec.steps[rec.steps.length - 1];
-      if (rec.lastStepAt && now - rec.lastStepAt <= REC_NAV_AFTER_STEP_MS) rec.navigated = true;
-      else if (last?.type === 'open') last.url = url;
-      else if (rec.steps.length < REC_MAX_STEPS) { rec.navigated = false; pushStep(rec, { type: 'open', url }); }
+      recordPageLoad(rec, current.url, Date.now());
     }
     await saveRecording(rec);
-    return !refusal;
+    return !refusal && !samePage;
   });
   if (go) await injectRecorder(tabId);
 }

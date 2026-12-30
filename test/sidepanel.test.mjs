@@ -488,6 +488,14 @@ describe('side panel: recording a workflow', () => {
     assert.doesNotMatch(p.$('rec-steps').textContent, /tea/);
   });
 
+  it('says how many steps clawser took when it did not take all', async () => {
+    const rec = { state: 'stopped', title: 'One', url: 'https://a.test/', reason: null, skipped: 0, steps };
+    const { p } = await setup(rec, { rec_send: () => ({ ok: true, stepsTaken: 3, stepsSent: 4 }) });
+    p.$('btn-rec-send').click(); await p.tick(); await p.tick();
+    assert.match(p.$('status').textContent, /took only 3 of the 4 steps/);
+    assert.equal(p.$('rec-steps').children.length, 4);
+  });
+
   it('says so when this clawser cannot take the steps, and keeps them', async () => {
     const rec = { state: 'stopped', title: 'One', url: 'https://a.test/', reason: null, skipped: 0, steps };
     const { p } = await setup(rec, { rec_send: () => ({ ok: true, stepsTaken: 0 }) });

@@ -10,7 +10,8 @@ const SHOP = 'https://shop.test/cart';
 const plain = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
 const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
 
-function boot({ url = SHOP, classes = ['read', 'interact'], draftReply = { accepted: true }, storage, inject, pending = null } = {}) {
+function boot({ url = SHOP, classes = ['read', 'interact'], draftReply = { accepted: true }, storage, inject, pending = null, restartOf } = {}) {
+  const page = { alive: false }; // the recorder still sits in the page (nothing was loaded)
   const injected = []; const torn = []; const drafts = [];
   let current = { id: 3, windowId: 1, url, title: 'Cart' };
   const b = loadBackground({
@@ -18,6 +19,7 @@ function boot({ url = SHOP, classes = ['read', 'interact'], draftReply = { accep
       get: async (id) => { if (id !== 3) throw new Error('gone'); return { ...current }; },
       query: async () => [{ id: 9, url: 'https://clawser.erisera.com/#workspace/ws1' }],
       sendMessage: async (tabId, m) => {
+        if (m.type === REC && m.action === 'ping') { if (!page.alive) throw new Error('Could not establish connection'); return { recording: true }; }
         if (m.type === REC) { torn.push(tabId); return { step: pending }; }
         if (m.request.type === 'clawser.btask.ping') return { result: { pong: true, wsId: 'ws1' } };
         drafts.push(plain(m.request));
@@ -25,13 +27,13 @@ function boot({ url = SHOP, classes = ['read', 'interact'], draftReply = { accep
       },
     },
     scripting: { executeScript: async (o) => { if (inject) throw new Error(inject); if (o.files?.[0] === 'recorder.js') injected.push(plain(o)); return [{}]; } },
-  }, { storage: storage ?? { siteGrants: { 'https://shop.test': { grantedAt: 1, classes }, 'https://a.test': { grantedAt: 1, classes } } } });
+  }, { sessionStore: restartOf?.b.sessionStore, badge: restartOf?.b.badge, storage: storage ?? { siteGrants: { 'https://shop.test': { grantedAt: 1, classes }, 'https://a.test': { grantedAt: 1, classes } } } });
   const ui = async (action, extra) => { const r = await b.sendUi({ action, ...extra }, PANEL); return plain(r.result ?? r); };
   const from = (action, extra = {}, sender = {}) => new Promise((res) => { b.hooks.listener({ type: REC, action, ...extra }, { id: 'ext-id', frameId: 0, tab: { id: 3, url: current.url }, url: current.url, ...sender }, (r) => res(plain(r))); });
   const go = async (to) => { current = { ...current, url: to }; b.tabUpdated(3, { status: 'complete' }, { ...current }); await settle(); };
   const rec = async () => (await ui('rec_status')).recording;
   const steps = async () => (await rec()).steps.map(({ id, ...s }) => s);
-  return { b, ui, from, go, rec, steps, injected, torn, drafts };
+  return { b, page, ui, from, go, rec, steps, injected, torn, drafts };
 }
 const click = (selector) => ({ step: { type: 'click', selector } });
 const fill = (selector, value) => ({ step: { type: 'fill', selector, value } });
@@ -144,6 +146,46 @@ describe('moving between pages', () => {
     assert.ok(!JSON.stringify(r).includes('ungranted'));
     assert.equal(t.b.badge.text, '');
   });
+  it('an address the page changes without loading is no step, however late', async () => {
+    const t = boot();
+    await t.ui('rec_start', { tabId: 3 });
+    await t.from('step', click('#x'));
+    t.b.sessionStore.btaskRecording.lastStepAt -= 60000;
+    t.page.alive = true;
+    await t.go('https://shop.test/cart?page=2');
+    assert.equal(t.injected.length, 1);
+    assert.deepEqual((await t.steps()).slice(1), [{ type: 'click', selector: '#x' }]);
+  });
+  it('right after a click such a change still makes the next step wait for its element', async () => {
+    const t = boot();
+    await t.ui('rec_start', { tabId: 3 });
+    await t.from('step', click('#x'));
+    t.page.alive = true;
+    await t.go('https://shop.test/item');
+    await t.from('step', click('#y'));
+    assert.equal(t.injected.length, 1);
+    assert.deepEqual((await t.steps()).slice(1), [{ type: 'click', selector: '#x' }, { type: 'wait', selector: '#y' }, { type: 'click', selector: '#y' }]);
+  });
+  it('a page that comes back from the Back button\'s cache is an open step once', async () => {
+    const t = boot();
+    await t.ui('rec_start', { tabId: 3 });
+    await t.from('step', click('#x'));
+    t.b.sessionStore.btaskRecording.lastStepAt -= 60000;
+    t.page.alive = true;
+    await t.go('https://shop.test/list');
+    assert.deepEqual(await t.from('back'), { recording: true });
+    assert.deepEqual((await t.steps()).slice(1), [{ type: 'click', selector: '#x' }, { type: 'open', url: 'https://shop.test/list' }]);
+    await t.ui('rec_stop');
+    assert.deepEqual(await t.from('back'), { recording: false });
+  });
+  it('a page that kept its recorder but may not be recorded any more ends the recording', async () => {
+    const t = boot();
+    await t.ui('rec_start', { tabId: 3 });
+    t.page.alive = true;
+    t.b.localStore.siteGrants = {};
+    await t.go('https://shop.test/cart#2');
+    assert.equal((await t.rec()).state, 'stopped');
+  });
   it('other tabs are never touched', async () => {
     const t = boot();
     await t.ui('rec_start', { tabId: 3 });
@@ -187,6 +229,29 @@ describe('ending', () => {
   });
 });
 
+describe('the toolbar badge', () => {
+  it('goes away when the recording ends after the service worker was restarted', async () => {
+    const t = boot();
+    await t.ui('rec_start', { tabId: 3 });
+    const again = boot({ restartOf: t });
+    assert.equal(again.b.badge.text, 'REC');
+    await again.ui('rec_stop');
+    assert.equal(again.b.badge.text, '');
+    assert.equal(again.b.badge.title, 'Clawser browser tasks');
+  });
+  it('stays while recording when a notice comes or goes, also after a restart, and shows the notice afterwards', async () => {
+    const t = boot();
+    await t.ui('rec_start', { tabId: 3 });
+    const again = boot({ restartOf: t });
+    await again.b.sandbox.clearNotice();
+    assert.equal(again.b.badge.text, 'REC');
+    await again.b.sandbox.setNotice({ kind: 'undelivered', message: 'Not delivered' });
+    assert.equal(again.b.badge.text, 'REC');
+    await again.ui('rec_stop');
+    assert.deepEqual(plain(again.b.badge), { text: '!', title: 'Not delivered' });
+  });
+});
+
 describe('handing over', () => {
   const recorded = async (o) => {
     const t = boot(o);
@@ -200,12 +265,19 @@ describe('handing over', () => {
     await t.ui('rec_stop');
     const [, first] = (await t.rec()).steps;
     await t.ui('rec_remove', { stepId: first.id });
-    assert.deepEqual(await t.ui('rec_send'), { ok: true, opened: false, stepsTaken: 2 });
+    assert.deepEqual(await t.ui('rec_send'), { ok: true, opened: false, stepsTaken: 2, stepsSent: 2 });
     const [d] = t.drafts;
     assert.equal(d.type, 'clawser.btask.draft'); assert.equal(d.kind, 'workflow'); assert.equal(d.origin, 'sidepanel');
     assert.equal(d.sources[0].url, SHOP);
     assert.deepEqual(d.steps, [{ type: 'open', url: SHOP }, { type: 'click', selector: '#go' }]);
     assert.equal(await t.rec(), null);
+  });
+  it('a clawser that took only some of them: they are all kept', async () => {
+    const t = await recorded({ draftReply: { accepted: true, steps: 2 } });
+    await t.ui('rec_stop');
+    const r = await t.ui('rec_send');
+    assert.equal(r.stepsTaken, 2); assert.equal(r.stepsSent, 3);
+    assert.equal((await t.rec()).steps.length, 3);
   });
   it('a clawser that does not know recorded steps: they are kept, and the reply says none were taken', async () => {
     const t = await recorded();

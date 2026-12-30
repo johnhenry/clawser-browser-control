@@ -157,13 +157,40 @@
     if (!real(ev)) return;
     const el = ev.target;
     if (tagOf(el) === 'INPUT') isSensitiveField(el);
+    if (el === entered) entered = null;
     if (isTextField(el)) dirty = el;
     else if (el.isContentEditable === true) dirty = editableRoot(el);
+  }
+
+  // Enter in a one-line field usually sends it, and a page may empty the field right then: the text is reported first. The key
+  // itself is no step a workflow has. Where the browser answers it with a click on the form's submit button, that click is
+  // recorded; otherwise the action is counted as not recorded, so the person knows that one is missing.
+  const ENTER_CLICK_MS = 300;
+  let entered = null; // the field Enter was pressed in, until it is typed in again
+  let enterTimer = null;
+
+  function submitButton(form) {
+    const all = form ? Array.from(form.querySelectorAll('button, input')) : [];
+    return all.find((b) => typeOf(b) === 'submit' || (tagOf(b) === 'INPUT' && typeOf(b) === 'image'));
+  }
+
+  function onKeyDown(ev) {
+    if (!real(ev) || ev.key !== 'Enter' || ev.isComposing === true || ev.repeat === true) return;
+    if (inShadow(ev)) { skipped(); return; }
+    const el = ev.target;
+    if (tagOf(el) !== 'INPUT' || !isTextField(el)) return;
+    if (dirty === el) { report(el); entered = el; }
+    clearTimeout(enterTimer);
+    enterTimer = null;
+    const button = submitButton(el.form);
+    if (button && !button.disabled) enterTimer = setTimeout(() => { enterTimer = null; if (on) skipped(); }, ENTER_CLICK_MS);
+    else skipped(); // now: the page may be gone in a moment
   }
 
   function onChange(ev) {
     if (!real(ev)) return;
     if (inShadow(ev)) { skipped(); return; }
+    if (ev.target === entered && ev.target.value === '') return; // emptied by the page, not by the person
     if (isTextField(ev.target) || tagOf(ev.target) === 'SELECT') report(ev.target);
   }
 
@@ -176,6 +203,8 @@
 
   function onClick(ev) {
     if (!real(ev)) return;
+    clearTimeout(enterTimer); // the click an Enter led to
+    enterTimer = null;
     if (inShadow(ev)) { skipped(); return; }
     const el = (ev.target.closest && ev.target.closest(CLICKABLE)) || ev.target;
     if (isTextField(el) || tagOf(el) === 'SELECT' || tagOf(el) === 'OPTION' || el.isContentEditable === true) return; // only moves the focus
@@ -191,10 +220,10 @@
     if (named) tell('step', { step: { type: 'click', text: label } }); else skipped();
   }
 
-  /** A page brought back by the Back button resumes with this script still in it: ask whether the recording is still on. */
-  function onPageShow(ev) { if (on && ev.persisted === true) tell('hello'); }
+  /** A page brought back by the Back button resumes with this script still in it: report it, which also asks whether the recording is still on. */
+  function onPageShow(ev) { if (on && ev.persisted === true) tell('back'); }
 
-  const LISTENERS = [['focusin', onFocus], ['input', onInput], ['change', onChange], ['focusout', onFocusOut], ['click', onClick], ['pageshow', onPageShow]];
+  const LISTENERS = [['focusin', onFocus], ['input', onInput], ['change', onChange], ['focusout', onFocusOut], ['keydown', onKeyDown], ['click', onClick], ['pageshow', onPageShow]];
 
   // ── The indicator ─────────────────────────────────────────────
 
@@ -241,6 +270,7 @@
     on = false;
     for (const [type, fn] of LISTENERS) window.removeEventListener(type, fn, true);
     clearInterval(guard);
+    clearTimeout(enterTimer);
     if (host && host.parentNode) host.parentNode.removeChild(host);
     host = null;
     window.__clawserRecorder = false; // a later recording on this page may start again
@@ -256,6 +286,7 @@
   function onMessage(msg, sender, sendResponse) {
     if (!msg || msg.type !== REC || (sender && sender.id !== chrome.runtime.id)) return false;
     if (msg.action === 'teardown') sendResponse({ step: teardown() });
+    if (msg.action === 'ping') sendResponse({ recording: on });
     return false;
   }
 
