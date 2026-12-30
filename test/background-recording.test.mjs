@@ -20,6 +20,7 @@ function boot({ url = SHOP, classes = ['read', 'interact'], draftReply = { accep
       query: async () => [{ id: 9, url: 'https://clawser.erisera.com/#workspace/ws1' }],
       sendMessage: async (tabId, m) => {
         if (m.type === REC && m.action === 'ping') { if (!page.alive) throw new Error('Could not establish connection'); return { recording: true }; }
+        if (m.type === REC && m.action === 'values') { page.values = m.on; return { recording: true }; }
         if (m.type === REC) { torn.push(tabId); return last ?? { step: pending }; }
         if (m.request.type === 'clawser.btask.ping') return { result: { pong: true, wsId: 'ws1' } };
         drafts.push(plain(m.request));
@@ -45,7 +46,8 @@ describe('starting', () => {
     assert.deepEqual(t.injected, [{ target: { tabId: 3, frameIds: [0] }, files: ['recorder.js'] }]);
     assert.deepEqual(await t.steps(), [{ type: 'open', url: SHOP }]);
     assert.equal(t.b.badge.text, 'REC');
-    assert.deepEqual(await t.from('hello'), { recording: true });
+    const hello = await t.from('hello');
+    assert.equal(hello.recording, true); assert.equal(hello.values, false); assert.ok(hello.salt);
   });
   it('needs a granted site with "interact" tools, never records clawser or a browser page', async () => {
     for (const [o, re] of [[{ classes: ['read'] }, /interact/], [{ storage: { siteGrants: {} } }, /Grant https:\/\/shop\.test/], [{ url: 'https://clawser.erisera.com/' }, /Clawser itself/], [{ url: 'chrome://settings' }, /http/]]) {
@@ -93,7 +95,7 @@ describe('starting', () => {
   });
   it('a web page or content script cannot start, stop, read or send a recording', async () => {
     const t = boot();
-    for (const action of ['rec_start', 'rec_status', 'rec_stop', 'rec_discard', 'rec_remove', 'rec_send']) {
+    for (const action of ['rec_start', 'rec_status', 'rec_stop', 'rec_discard', 'rec_remove', 'rec_values', 'rec_send']) {
       const r = await t.b.sendUi({ action, tabId: 3 }, { id: 'ext-id', tab: { id: 3 }, url: SHOP });
       assert.ok(r.error, action);
       assert.ok((await t.b.send(action, { tabId: 3 })).error, action);
@@ -123,7 +125,7 @@ describe('reports from the page', () => {
   });
   it('correcting a field keeps only its final value, also when that one is secret', async () => {
     const t = boot();
-    await t.ui('rec_start', { tabId: 3 });
+    await t.ui('rec_start', { tabId: 3 }); await t.ui('rec_values', { on: true });
     await t.from('step', fill('#q', 'one')); await t.from('step', fill('#q', 'two'));
     assert.deepEqual((await t.steps()).at(-1), { type: 'fill', selector: '#q', value: 'two' });
     await t.from('step', { step: { type: 'fill', selector: '#q' } });
@@ -140,6 +142,67 @@ describe('reports from the page', () => {
   });
 });
 
+describe('what is typed', () => {
+  const start = async (o) => { const t = boot(o); await t.ui('rec_start', { tabId: 3 }); return t; };
+  it('is kept only while the switch is on, and the switch is off for every new recording', async () => {
+    const t = await start();
+    assert.equal((await t.rec()).values, false);
+    await t.from('step', fill('#a', 'one'));
+    assert.deepEqual(await t.ui('rec_values', { on: true }), { ok: true });
+    assert.equal(t.page.values, true); assert.equal((await t.from('hello')).values, true);
+    await t.from('step', fill('#b', 'two'));
+    await t.ui('rec_values', { on: false }); assert.equal(t.page.values, false);
+    await t.from('step', fill('#c', 'three'));
+    assert.deepEqual((await t.steps()).slice(1), [{ type: 'fill', selector: '#a' }, { type: 'fill', selector: '#b', value: 'two' }, { type: 'fill', selector: '#c' }]);
+    await t.ui('rec_values', { on: true }); await t.ui('rec_discard'); await t.ui('rec_start', { tabId: 3 });
+    assert.equal((await t.rec()).values, false);
+    await t.ui('rec_stop');
+    assert.equal((await t.ui('rec_values', { on: true })).ok, false);
+  });
+  it('on a later page too, a value with something typed in a password box is left out; the hashes go when the recording ends', async () => {
+    const t = await start(); await t.ui('rec_values', { on: true });
+    const { salt } = await t.from('hello');
+    const { createHash } = await import('node:crypto');
+    const secret = (v) => t.from('secret', { length: v.length, hash: createHash('sha256').update(`${salt}:${v}`).digest('hex') });
+    await secret('hunter22'); await secret('ab'); await t.from('secret', { length: 3, hash: 'no hash' });
+    for (const [v, kept] of [['say HUNTER22 twice', false], ['hunter2', true], ['ab', false], ['about', true]]) {
+      await t.from('step', fill(`#${v.length}`, v));
+      assert.equal('value' in (await t.steps()).at(-1), kept, v);
+    }
+    await t.from('step', click('[aria-label="hunter22"]'));
+    assert.equal((await t.rec()).skipped, 1);
+    assert.equal(t.b.sessionStore.btaskRecording.secrets.length, 2);
+    assert.equal((await t.rec()).secrets, undefined);
+    await t.ui('rec_stop');
+    assert.equal(t.b.sessionStore.btaskRecording.secrets, undefined); assert.equal(t.b.sessionStore.btaskRecording.salt, undefined);
+  });
+  it('keys of an on-screen keypad become one step in a row, whatever else is in the message', async () => {
+    const t = await start();
+    for (let i = 0; i < 4; i++) await t.from('step', { step: { type: 'keys', selector: `#k${i}`, text: String(i), value: String(i) } });
+    await t.from('step', click('#ok')); await t.from('step', { step: { type: 'keys' } });
+    assert.deepEqual((await t.steps()).slice(1), [{ type: 'keys' }, { type: 'click', selector: '#ok' }, { type: 'keys' }]);
+  });
+  it('a notice that could not be seen is given as the reason', async () => {
+    const t = await start();
+    await t.from('stop', { hidden: true });
+    assert.match((await t.rec()).reason, /notice could not be seen/);
+  });
+});
+
+describe('addresses', () => {
+  it('keep origin and path; parts that look like a code, and query values, are replaced', () => {
+    const { recordableUrl } = boot().b.sandbox;
+    for (const [from, to] of [
+      ['https://u:p@a.test/shop/red-shoes_42#top', '/shop/red-shoes_42'], ['https://a.test/', '/'], ['https://a.test/api/v1beta1/items/', '/api/v1beta1/items/'],
+      ['https://a.test/blog/2026/12/a-title', '/blog/2026/12/a-title'], ['https://a.test/auth/login', '/auth/login'], ['https://a.test/product/iphone15', '/product/iphone15'],
+      ['https://a.test/reset/x7y', '/reset/REPLACE-ME'], ['https://a.test/i/AB12CD', '/i/REPLACE-ME'], ['https://a.test/orders/20481234/pay', '/orders/REPLACE-ME/pay'],
+      ['https://a.test/d/550e8400-e29b-41d4-a716-446655440000', '/d/REPLACE-ME'], ['https://a.test/u/ann%40example.org', '/u/REPLACE-ME'], ['https://a.test/p;jsessionid=1A', '/REPLACE-ME'],
+      ['https://a.test/%E0%A4%A', '/REPLACE-ME'], ['https://a.test/l?q=tea&flag&20481234=1', '/l?q=REPLACE-ME&flag&REPLACE-ME=REPLACE-ME'],
+    ]) assert.equal(recordableUrl(from), 'https://a.test' + to, from);
+    assert.equal(recordableUrl('javascript:alert(1)'), null);
+  });
+});
+
 describe('moving between pages', () => {
   it('a page that loads right after a click is recorded again, and the next step waits for its element', async () => {
     const t = boot();
@@ -150,13 +213,13 @@ describe('moving between pages', () => {
     await t.from('step', click('#ok'));
     assert.deepEqual((await t.steps()).slice(1), [{ type: 'click', selector: '#next' }, { type: 'wait', selector: '#ok' }, { type: 'click', selector: '#ok' }]);
   });
-  it('an address the person went to becomes an open step, without credentials or secret parameters', async () => {
+  it('an address the person went to becomes an open step with its origin and path only', async () => {
     const t = boot();
     await t.ui('rec_start', { tabId: 3 });
     await t.from('step', click('#x'));
     t.b.sessionStore.btaskRecording.lastStepAt -= 60000;
     await t.go('https://a.test/r?keyword=tea&access_token=abc&code=42&reset_key=1&email=a@b.c&x=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.x#access_token=zzz');
-    assert.deepEqual((await t.steps()).at(-1), { type: 'open', url: 'https://a.test/r?keyword=tea' });
+    assert.deepEqual((await t.steps()).at(-1), { type: 'open', url: 'https://a.test/r?keyword=REPLACE-ME&access_token=REPLACE-ME&code=REPLACE-ME&reset_key=REPLACE-ME&email=REPLACE-ME&x=REPLACE-ME' });
   });
   it('going to a site that is not granted ends the recording and keeps the steps', async () => {
     const t = boot();
@@ -219,7 +282,7 @@ describe('moving between pages', () => {
 describe('ending', () => {
   it('stop takes the recorder out of the page and adds the text still being typed', async () => {
     const t = boot({ pending: { type: 'fill', selector: '#q', value: 'half' } });
-    await t.ui('rec_start', { tabId: 3 });
+    await t.ui('rec_start', { tabId: 3 }); await t.ui('rec_values', { on: true });
     await t.ui('rec_stop');
     assert.deepEqual(t.torn, [3]);
     assert.deepEqual((await t.steps()).at(-1), { type: 'fill', selector: '#q', value: 'half' });
@@ -242,8 +305,9 @@ describe('ending', () => {
   });
   it('discard forgets everything, and nothing is written to disk', async () => {
     const t = boot();
-    await t.ui('rec_start', { tabId: 3 });
+    await t.ui('rec_start', { tabId: 3 }); await t.ui('rec_values', { on: true });
     await t.from('step', fill('#q', 'typed-words'));
+    assert.ok(JSON.stringify(t.b.sessionStore).includes('typed-words'));
     await t.ui('rec_discard');
     assert.equal(await t.rec(), null);
     assert.equal(t.b.sessionStore.btaskRecording, undefined);

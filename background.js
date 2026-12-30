@@ -3823,6 +3823,8 @@ async function handleUiMessage(msg, sender) {
       return { recording: publicRecording(await getRecording()) };
     case 'rec_stop':
       return stopRecording('You stopped the recording.');
+    case 'rec_values':
+      return setRecordValues(msg.on === true);
     case 'rec_remove':
       return removeRecordedStep(msg.stepId);
     case 'rec_discard':
@@ -4127,9 +4129,11 @@ const REC_MAX_VALUE = 2000;
 const REC_MAX_MS = 30 * 60000;
 /** A page load this soon after a recorded action is taken as its result; a later one as the person going to an address. */
 const REC_NAV_AFTER_STEP_MS = 5000;
-const REC_SECRET_PARAM = /token|session|secret|passw|passcode|pwd|signature|otp|jwt|saml|assertion|credential|ticket|nonce|csrf|xsrf|verif|invite|magic|(^|[_.-])(code|sid|key|auth|sig|state|pin|hash|email|e-mail)$|(api|access|reset|login|auth)[_.-]?(key|code|id)/i;
-/** A value that is a signed token (JWT), whatever the parameter is called. */
-const REC_SECRET_VALUE = /^eyJ[\w-]{8,}\.[\w-]+/;
+/** Stands for what is left out of an address. Not "{{", which clawser reads as a workflow parameter. */
+const REC_REPLACED = 'REPLACE-ME';
+/** Path parts that are often followed by a one-time or personal code. */
+const REC_BEFORE_CODE = /(^|[-_.])(reset|invite|invitation|token|verify|verification|confirm|confirmation|activate|activation|magic|link|unsubscribe|share|join|session|auth|oauth|otp|code|key|s)$/i;
+const REC_MAX_SECRETS = 50;
 /** Characters that are invisible or change the direction of text: they would make a label read as another one. */
 const REC_UNREADABLE = /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
 
@@ -4161,25 +4165,61 @@ function publicRecording(rec) {
     url: rec.url,
     reason: rec.reason ? clampText(rec.reason, 300) : null,
     skipped: rec.skipped,
+    values: rec.values === true,
     steps: rec.steps.map((s) => ({ ...s })),
   };
 }
 
-/** An address as a step may hold it: http(s), no credentials, no secret-looking parameters (a login link must not end up in a workflow). */
+/** A word that looks like a code, number or token and not like a name: "4f9a2c81", "AB12CD", "20481234". Same in recorder.js. */
+function codeWord(w) {
+  if (/^v\d+[a-z]*\d*$/i.test(w)) return false; // v2, v1beta1
+  const count = (re) => (w.match(re) || []).length;
+  if (count(/\p{Nd}/gu) >= 5 || (w.length >= 32 && /^[a-z0-9]+$/i.test(w))) return true;
+  if (w.length >= 6 && count(/\p{Nd}/gu) >= 2 && count(/\p{L}(?=\p{Nd})|\p{Nd}(?=\p{L})/gu) >= 2) return true;
+  return w.length >= 16 && count(/[a-z](?=[A-Z])|[A-Z](?=[a-z])/g) >= 6;
+}
+
+/** An address as a step may hold it: http(s), origin and path. Path parts that look like a code, and every query value, are replaced. */
 function recordableUrl(value) {
   const href = safeHttpUrl(value);
   if (!href) return null;
   const u = new URL(href);
-  u.username = '';
-  u.password = '';
-  for (const [k, v] of [...u.searchParams]) if (REC_SECRET_PARAM.test(k) || REC_SECRET_VALUE.test(v)) u.searchParams.delete(k);
-  const inHash = new URLSearchParams(u.hash.replace(/^#[^?=&]*\?|^#/, ''));
-  if ([...inHash].some(([k, v]) => REC_SECRET_PARAM.test(k) || REC_SECRET_VALUE.test(v))) u.hash = '';
-  return u.href;
+  const isCode = (t) => t.length > 100 || /@/.test(t) || (t.match(/[\p{L}\p{N}]+/gu) || []).some(codeWord);
+  const parts = u.pathname.split('/').map((raw) => { let t; try { t = decodeURIComponent(raw); } catch { t = null; } return { raw, t }; });
+  const path = parts.map(({ raw, t }, i) => {
+    if (raw === '') return raw;
+    if (t === null || /[;=]/.test(t) || isCode(t)) return REC_REPLACED;
+    if (i > 0 && REC_BEFORE_CODE.test(parts[i - 1].t ?? '') && (/\d/.test(t) || t.length >= 12 || /[a-z][A-Z]/.test(t))) return REC_REPLACED;
+    return raw;
+  }).join('/');
+  const query = [...u.searchParams].slice(0, 20).map(([k, v]) => (k.length > 40 || isCode(k) ? REC_REPLACED : encodeURIComponent(k)) + (v === '' ? '' : `=${REC_REPLACED}`));
+  return u.origin + path + (query.length ? `?${query.join('&')}` : '');
+}
+
+/** Does `text` contain something typed in a password box earlier in this recording? Only salted hashes of those are kept. */
+async function hasRecordedSecret(rec, text) {
+  const t = String(text ?? '').toLowerCase();
+  for (const length of new Set((rec.secrets || []).map((s) => s.length))) {
+    const known = new Set(rec.secrets.filter((s) => s.length === length).map((s) => s.hash));
+    // Very short ones would match nearly everything, so those count only as the whole value.
+    const pieces = length < 3 ? (t.length === length ? [t] : []) : Array.from({ length: Math.max(0, t.length - length + 1) }, (_, i) => t.slice(i, i + length));
+    const hashes = await Promise.all([...new Set(pieces)].map(async (p) => {
+      const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${rec.salt}:${p}`));
+      return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, '0')).join('');
+    }));
+    if (hashes.some((h) => known.has(h))) return true;
+  }
+  return false;
+}
+
+function addRecordedSecret(rec, { length, hash }) {
+  if (!Number.isInteger(length) || length < 1 || length > 200 || !/^[0-9a-f]{64}$/.test(hash)) return;
+  rec.secrets = [...(rec.secrets || []).filter((s) => s.hash !== hash), { length, hash }].slice(-REC_MAX_SECRETS);
 }
 
 /** Everything a page-side script reports is rebuilt here, field by field. Returns null for anything unusable. */
-function cleanRecordedStep(raw) {
+function cleanRecordedStep(raw, values) {
+  if (raw?.type === 'keys') return { type: 'keys' }; // keys of an on-screen keypad or keyboard: never which
   if (!raw || typeof raw !== 'object' || !['click', 'fill', 'select'].includes(raw.type)) return null;
   const usable = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]|\{\{/.test(v) && !REC_UNREADABLE.test(v);
   const step = { type: raw.type };
@@ -4187,7 +4227,7 @@ function cleanRecordedStep(raw) {
   else if (raw.type === 'click' && usable(raw.text, REC_MAX_TEXT)) step.text = raw.text;
   else return null;
   // "{{" would be read as a workflow parameter, so such a value is left for the person to enter.
-  if (raw.type !== 'click' && typeof raw.value === 'string' && raw.value.length <= REC_MAX_VALUE && !raw.value.includes('{{')) step.value = raw.value;
+  if (values && raw.type !== 'click' && typeof raw.value === 'string' && raw.value.length <= REC_MAX_VALUE && !raw.value.includes('{{')) step.value = raw.value;
   return step;
 }
 
@@ -4197,9 +4237,10 @@ function pushStep(rec, step) {
 }
 
 /** Add one reported step to `rec` (changed in place). */
-function addRecordedStep(rec, raw, now) {
-  const step = cleanRecordedStep(raw);
-  if (!step) { rec.skipped += 1; return; }
+async function addRecordedStep(rec, raw, now) {
+  const step = cleanRecordedStep(raw, rec.values === true);
+  if (step && 'value' in step && await hasRecordedSecret(rec, step.value)) delete step.value;
+  if (!step || await hasRecordedSecret(rec, step.selector ?? step.text)) { rec.skipped += 1; return; }
   if (rec.navigated) {
     // The step is on a page that had to load first.
     rec.navigated = false;
@@ -4207,6 +4248,7 @@ function addRecordedStep(rec, raw, now) {
   }
   const last = rec.steps[rec.steps.length - 1];
   rec.lastStepAt = now;
+  if (last && step.type === 'keys' && last.type === 'keys') return;
   if (last && step.type !== 'click' && last.type === step.type && last.selector === step.selector) { // corrected: keep the final value
     if ('value' in step) last.value = step.value; else delete last.value;
     return;
@@ -4218,6 +4260,8 @@ function addRecordedStep(rec, raw, now) {
 function endRecording(rec, reason) {
   if (rec.state !== 'recording') return;
   rec.state = 'stopped';
+  delete rec.salt;
+  delete rec.secrets;
   rec.reason = reason;
 }
 
@@ -4249,7 +4293,7 @@ async function startRecording(tabId) {
     if (refusal) return { ok: false, error: refusal };
     const now = Date.now();
     const url = recordableUrl(tab.url);
-    const rec = { state: 'recording', tabId, url, title: clampText(tab.title, BTASK_MAX_TITLE), startedAt: now, lastStepAt: 0, navigated: false, skipped: 0, seq: 0, reason: null, steps: [] };
+    const rec = { state: 'recording', tabId, url, title: clampText(tab.title, BTASK_MAX_TITLE), startedAt: now, lastStepAt: 0, navigated: false, skipped: 0, values: false, salt: crypto.randomUUID(), secrets: [], seq: 0, reason: null, steps: [] };
     pushStep(rec, { type: 'open', url });
     await saveRecording(rec);
     recordAudit({ timestamp: now, action: 'record_workflow', tabId, url: new URL(url).origin, success: true, error: null });
@@ -4273,11 +4317,25 @@ async function stopRecording(reason) {
   const last = await removeRecorder(rec.tabId); // text typed but not yet reported
   await withRecording(async (cur) => {
     if (!cur || cur.state !== 'recording' || cur.startedAt !== rec.startedAt) return;
-    if (last?.step) addRecordedStep(cur, last.step, Date.now());
+    if (last?.step) await addRecordedStep(cur, last.step, Date.now());
     else if (last?.skipped) cur.skipped += 1;
     endRecording(cur, reason);
     await saveRecording(cur);
   });
+  return { ok: true };
+}
+
+/** The switch "Also note what I type": off for every new recording, and only for the one that is on. */
+async function setRecordValues(on) {
+  const tabId = await withRecording(async (rec) => {
+    if (!rec || rec.state !== 'recording') return null;
+    rec.values = on;
+    await saveRecording(rec);
+    return rec.tabId;
+  });
+  if (tabId === null) return { ok: false, error: 'No recording is on' };
+  // A page that does not get this is still loading and asks for it when its recorder starts; turned off, no value is taken here anyway.
+  await chrome.tabs.sendMessage(tabId, { type: REC_MARKER, action: 'values', on }).catch(() => null);
   return { ok: true };
 }
 
@@ -4318,14 +4376,15 @@ async function handleRecorderMessage(msg, sender) {
   if (await recordingRefusal(sender.url || sender.tab.url)) return no;
   return withRecording(async (rec) => {
     if (!rec || rec.state !== 'recording' || rec.tabId !== sender.tab.id) return no;
-    if (msg.action === 'hello') return { recording: true };
+    if (msg.action === 'hello') return { recording: true, values: rec.values === true, salt: rec.salt };
     if (msg.action === 'skipped') rec.skipped += 1;
-    else if (msg.action === 'step') addRecordedStep(rec, msg.step, Date.now());
+    else if (msg.action === 'step') await addRecordedStep(rec, msg.step, Date.now());
+    else if (msg.action === 'secret') addRecordedSecret(rec, msg);
     else if (msg.action === 'back') recordPageLoad(rec, sender.url || sender.tab.url, Date.now());
     else if (msg.action === 'stop') {
-      if (msg.step) addRecordedStep(rec, msg.step, Date.now());
+      if (msg.step) await addRecordedStep(rec, msg.step, Date.now());
       else if (msg.skipped) rec.skipped += 1;
-      endRecording(rec, 'You stopped the recording on the page.');
+      endRecording(rec, msg.hidden === true ? 'The recording stopped because its notice could not be seen on the page. The steps up to there are kept.' : 'You stopped the recording on the page.');
     } else return no;
     await saveRecording(rec);
     if (rec.state !== 'recording' && msg.action !== 'stop') await removeRecorder(rec.tabId);

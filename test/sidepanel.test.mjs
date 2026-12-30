@@ -457,7 +457,7 @@ describe('side panel: recording a workflow', () => {
     assert.equal(p.$('recording').hidden, true);
     p.$('btn-record').click(); await p.tick();
     assert.equal(p.$('btn-send').textContent, 'Start recording');
-    assert.match(p.$('picker-hint').textContent, /left out where the extension recognises them\. It can miss some, so check every step/);
+    assert.match(p.$('picker-hint').textContent, /What you type is not noted, unless you turn that on after the start/);
     assert.equal(p.sentMessages.some((m) => m.action === 'rec_start'), false);
     p.$('btn-send').click(); await p.tick(); await p.tick();
     assert.equal(p.sentMessages.find((m) => m.action === 'rec_start').tabId, 1);
@@ -465,6 +465,21 @@ describe('side panel: recording a workflow', () => {
     assert.equal(p.$('recording').hidden, false);
     assert.equal(p.$('btn-rec-stop').hidden, false);
     assert.equal(p.$('btn-rec-send').hidden, true);
+  });
+
+  it('the switch for typed text is shown while recording, is off, and goes back when it does not work', async () => {
+    const rec = { state: 'recording', title: 'One', url: 'https://a.test/', reason: null, skipped: 0, values: false, steps: [{ id: 1, type: 'keys' }] };
+    let ok = true;
+    const { p, state } = await setup(rec, { rec_values: (s, m) => { if (!ok) return { ok: false, error: 'No recording is on' }; s.rec = { ...s.rec, values: m.on }; return { ok: true }; } });
+    const box = p.$('rec-values');
+    assert.equal(p.$('rec-values-row').hidden, false); assert.equal(box.checked, false);
+    assert.match(p.$('rec-steps').textContent, /which ones is not recorded/);
+    box.checked = true; box.fire('change'); await p.tick(); await p.tick(); await p.tick();
+    assert.equal(p.sentMessages.find((m) => m.action === 'rec_values').on, true); assert.equal(state.rec.values, true);
+    ok = false; box.checked = false; box.fire('change'); await p.tick(); await p.tick(); await p.tick();
+    assert.equal(box.checked, true);
+    state.rec = { ...rec, state: 'stopped' }; p.intervals.forEach((i) => i.fn()); await p.tick(); await p.tick();
+    assert.equal(p.$('rec-values-row').hidden, true);
   });
 
   it('a refusal is said in words and leaves the picker open', async () => {

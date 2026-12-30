@@ -1,6 +1,6 @@
 # Clawser Browser Control — Privacy Policy
 
-**Last updated:** December 24, 2026 (for the version after 0.6.0)
+**Last updated:** December 30, 2026 (for the version after 0.6.0)
 
 ## Overview
 
@@ -27,7 +27,7 @@ The extension requires browser permissions to provide its functionality. When ac
 - **Cookies** — to relay authentication state to the agent when requested
 - **Network requests** — to monitor page network activity when requested
 - **Browser-task drafts** — when you use the side panel or a right-click entry, the page title, URL, and (for a section) a selector and a short text hint of at most 120 characters are sent to your own Clawser tab as a draft. Nothing runs until you confirm it in Clawser
-- **Recorded workflow steps** — only when you press "Record workflow" in the side panel, pick a tab and start the recording. While it is on (the page, the toolbar icon and the side panel all show it), the extension notes your clicks, the text you type and the options you choose in that one tab. The contents of fields that the extension recognises as password, payment, one-time-code or similar fields are not recorded. It can miss some, and a secret typed into any other field is recorded, so check the listed steps before you send them. The steps stay in the browser's memory until you send them to your own Clawser tab or discard them
+- **Recorded workflow steps** — only when you press "Record workflow" in the side panel, pick a tab and start the recording. While it is on (the page, the toolbar icon and the side panel all show it), the extension notes your clicks and which fields you fill in, in that one tab. What you type and choose is not noted, unless you turn on "Also note what I type", which is off at the start of every recording. Password boxes are never noted; to leave their contents out of later steps, a salted hash is kept in memory until the recording ends. With that switch on, the extension also tries to leave out payment details, one-time codes and similar fields, but it cannot recognise all of them, so check the listed steps before you send them. Parts of web addresses that could be private are replaced. The steps stay in the browser's memory until you send them to your own Clawser tab or discard them
 - **WebMCP tools** — the names, descriptions and schemas of tools a web page registers on `document.modelContext`, and the result of a tool call, only when the local Clawser workspace asks for them
 
 All accessed data is processed locally and communicated only to the Clawser workspace running on your local machine (localhost).

@@ -45,7 +45,7 @@
         </li>
         <li>
           <button type="button" id="btn-record" aria-describedby="d-record">Record workflow</button>
-          <span id="d-record" class="desc">Do the steps yourself on one page while the extension notes your clicks and typing. Off until you start it, and shown on the page while it is on.</span>
+          <span id="d-record" class="desc">Do the steps yourself on one page while the extension notes what you click and which fields you fill in. Off until you start it, and shown on the page while it is on.</span>
         </li>
       </ul>
     </section>
@@ -53,6 +53,10 @@
     <section id="recording" aria-labelledby="rec-h" hidden>
       <h2 id="rec-h" tabindex="-1">Recording</h2>
       <p id="rec-state" role="status" aria-live="polite"></p>
+      <div id="rec-values-row" hidden>
+        <label><input type="checkbox" id="rec-values" aria-describedby="rec-values-d"> Also note what I type</label>
+        <p id="rec-values-d" class="hint">Off for every new recording: a step then says which field you filled in, and you add the text later. While this is on, the text you type and the options you choose are noted too. Password boxes never are. The extension tries to leave out payment details and codes, but it cannot recognise all of them, so do not turn this on where you enter anything secret, and check every step.</p>
+      </div>
       <p id="rec-skipped" class="hint" hidden></p>
       <ol id="rec-steps" aria-labelledby="rec-h"></ol>
       <div class="row">

@@ -42,7 +42,7 @@
     record: {
       title: 'Record workflow',
       legend: 'Open tabs (choose one)',
-      hint: 'While recording is on, your clicks, the text you type and the options you choose in this one tab are noted as steps, and the page shows that it is on. Passwords, payment details and one-time codes are left out where the extension recognises them. It can miss some, so check every step. Nothing leaves the extension until you check the steps here and send them to clawser.',
+      hint: 'While recording is on, your clicks and the fields you fill in, in this one tab, are noted as steps, and the page shows that it is on. What you type is not noted, unless you turn that on after the start. Parts of addresses that could be private are replaced by REPLACE-ME. Nothing leaves the extension until you check the steps here and send them to clawser.',
       min: 1,
       multiple: false,
       submit: 'Start recording',
@@ -360,9 +360,10 @@
 
   function describeStep(s) {
     const readable = (t) => String(t).replace(/[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, ''); // nothing that turns the text around
-    const where = s.selector ? s.selector : `"${s.text}"`;
+    const where = readable(s.selector ? s.selector : `"${s.text}"`);
     if (s.type === 'open') return `Open ${s.url}`;
     if (s.type === 'wait') return `Wait for ${where}`;
+    if (s.type === 'keys') return 'Press keys of an on-screen keypad or keyboard (which ones is not recorded)';
     if (s.type === 'click') return `Click ${where}`;
     const value = 'value' in s ? `"${readable(s.value)}"` : 'a value you enter in clawser (not recorded)';
     return s.type === 'select' ? `Choose ${value} in ${where}` : `Fill ${where} with ${value}`;
@@ -381,8 +382,10 @@
     $('rec-state').textContent = on
       ? `Recording your actions in "${rec.title || rec.url}".`
       : `${rec.reason || 'Stopped.'} Check the steps, remove any you do not want, then send them. Nothing has been sent yet.`;
+    $('rec-values-row').hidden = !on;
+    $('rec-values').checked = rec.values === true;
     $('rec-skipped').hidden = !rec.skipped;
-    $('rec-skipped').textContent = rec.skipped ? `${rec.skipped} ${rec.skipped === 1 ? 'action was' : 'actions were'} not recorded: the extension could not point at the element, it was the Enter key or something inside a frame, the browser or the page filled in the field, or it could have been a code or a file.` : '';
+    $('rec-skipped').textContent = rec.skipped ? `${rec.skipped} ${rec.skipped === 1 ? 'action was' : 'actions were'} not recorded: the extension could not point at the element, it was the Enter key or something inside a frame, the browser or the page filled in the field, or it was a file or something that could be private.` : '';
     $('btn-rec-stop').hidden = !on;
     $('btn-rec-send').hidden = on;
     $('rec-steps').replaceChildren(...rec.steps.map((s) => {
@@ -442,6 +445,11 @@
   $('btn-workflow').addEventListener('click', () => openPicker('workflow'));
   $('btn-record').addEventListener('click', () => openPicker('record'));
   $('btn-rec-stop').addEventListener('click', () => recordingAction('rec_stop', {}, 'Recording stopped. Check the steps below.', 'rec-h'));
+  $('rec-values').addEventListener('change', async () => {
+    const on = $('rec-values').checked;
+    const ok = await recordingAction('rec_values', { on }, on ? 'From now on the text you type is noted too.' : 'The text you type is no longer noted. What was noted before is still in the list.');
+    if (!ok) { shownRecording = null; await refreshRecording(); }
+  });
   $('btn-rec-send').addEventListener('click', sendRecording);
   $('btn-rec-discard').addEventListener('click', () => recordingAction('rec_discard', {}, 'Recording discarded.', 'btn-record'));
   chrome.storage?.onChanged?.addListener((changes, area) => { if (area === 'session' && 'btaskRecording' in changes) refreshRecording(); });
