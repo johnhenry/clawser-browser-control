@@ -1940,8 +1940,18 @@ const ROUTINE_EXEC_TIMEOUT_MS = 30000;
  * longer than 30 s on a slow site; closing the tab mid-check would fail every check. */
 const MONITOR_EXEC_TIMEOUT_MS = 120000;
 
+/** A workflow asks the person before every step that changes a page and waits up to 5 minutes for each answer
+ * (clawser counts no answer as "denied", which ends the run). The page replies as soon as the run settles, so this
+ * is only the limit for a page that never answers. Closing the tab while a question is open, or after a click was
+ * sent, would leave the run "Outcome uncertain". */
+const WORKFLOW_EXEC_TIMEOUT_MS = 15 * 60000;
+/** Chrome stops an idle service worker after 30 s and a hidden tab's heartbeat can be slower than that, so a
+ * workflow wait calls an extension API this often. */
+const WORKFLOW_KEEPALIVE_MS = 20000;
+
 function routineTimeoutMs(routine) {
-  return (routine?.action?.type === 'btask_monitor' || routine?.actionType === 'btask_monitor') ? MONITOR_EXEC_TIMEOUT_MS : ROUTINE_EXEC_TIMEOUT_MS;
+  if (isWorkflowRoutine(routine)) return WORKFLOW_EXEC_TIMEOUT_MS;
+  return isMonitorRoutine(routine) ? MONITOR_EXEC_TIMEOUT_MS : ROUTINE_EXEC_TIMEOUT_MS;
 }
 /** The page can take a while to connect (slow boot; the locked runner starts early but not instantly). */
 const TAB_OPEN_WAIT_MS = 60000;
@@ -2008,6 +2018,11 @@ function isMonitorRoutine(r) {
   return r?.action?.type === 'btask_monitor' || r?.actionType === 'btask_monitor';
 }
 
+/** A scheduled workflow can click and fill in forms, so it is started at most once per due time and never retried. */
+function isWorkflowRoutine(r) {
+  return r?.action?.type === 'btask_workflow' || r?.actionType === 'btask_workflow';
+}
+
 /** Remember the live workspace tab (memory now, storage.local best-effort) if its origin is allowed. */
 function rememberWorkspace({ tabId, url, wsId }) {
   const lastSeen = Date.now();
@@ -2056,13 +2071,13 @@ const SYNC_ID_RE = /^[A-Za-z0-9_.:-]{1,100}$/;
 /** Browser-task DEFINITION ids. Shared contract with clawser: ID_RE in
  * web/clawser-btask-store.mjs (also docs/BROWSER-TASKS.md). The extension never receives a
  * definition id on its own (a synced routine carries no action payload); it only sees one
- * embedded in a monitor routine's id, `btask_<definitionId>`. */
+ * embedded in a monitor or workflow routine's id, `btask_<definitionId>`. */
 const DEFINITION_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const BTASK_ROUTINE_PREFIX = 'btask_';
 
 function isDefinitionId(v) { return typeof v === 'string' && DEFINITION_ID_RE.test(v); }
 
-/** Routine id of a browser-task monitor: `btask_` + a valid definition id (clawser: routineIdFor). */
+/** Routine id of a browser-task monitor or workflow: `btask_` + a valid definition id (clawser: routineIdFor). */
 function isBtaskRoutineId(id) {
   return typeof id === 'string' && id.startsWith(BTASK_ROUTINE_PREFIX) && isDefinitionId(id.slice(BTASK_ROUTINE_PREFIX.length));
 }
@@ -2091,7 +2106,7 @@ function sanitizeSyncedRoutines(list, wsId) {
   for (const r of Array.isArray(list) ? list : []) {
     if (out.length >= SYNC_MAX_ROUTINES) break;
     if (!r || typeof r !== 'object' || typeof r.id !== 'string' || !SYNC_ID_RE.test(r.id) || seen.has(r.id)) continue;
-    // The btask_ namespace is reserved for monitor routines, whose id embeds a definition id.
+    // The btask_ namespace is reserved for monitor and workflow routines, whose id embeds a definition id.
     if (r.id.startsWith(BTASK_ROUTINE_PREFIX) && !isBtaskRoutineId(r.id)) continue;
     const trigger = sanitizeSyncedTrigger(r.trigger);
     if (!trigger) continue;
@@ -2275,6 +2290,20 @@ async function findLiveWorkspaceTabs(wsId) {
 }
 
 /**
+ * Run a routine in a tab the person already has open. A workflow also leaves an "attempt started" record (without a
+ * tab id: this tab is not ours to close), so a worker killed during the long wait still reports the attempt.
+ */
+async function runInOpenTab(tabId, routineId, timeoutMs, isWorkflow) {
+  if (!isWorkflow) return requestRoutineExecution(tabId, routineId, timeoutMs);
+  const attempt = await startAttempt(routineId, lastKnownWorkspaceTab?.wsId, lastKnownWorkspaceTab?.url, true);
+  try {
+    return await requestRoutineExecution(tabId, routineId, timeoutMs);
+  } finally {
+    await finishAttempt(attempt);
+  }
+}
+
+/**
  * Execute a due routine by delegating to a live Clawser tab — the
  * currently-known one if still open at the same URL, an already-open tab for the same
  * workspace, or a freshly opened background tab at the last-known workspace URL.
@@ -2283,13 +2312,13 @@ async function findLiveWorkspaceTabs(wsId) {
  * what happened, including honest failure when no workspace has ever been seen.
  * @returns {Promise<{success: boolean, error: string|null, locked?: boolean}>}
  */
-async function delegateRoutineExecution(routineId, timeoutMs = ROUTINE_EXEC_TIMEOUT_MS, isMonitor = false) {
+async function delegateRoutineExecution(routineId, timeoutMs = ROUTINE_EXEC_TIMEOUT_MS, isMonitor = false, isWorkflow = false) {
   if (lastKnownWorkspaceTab && lastKnownWorkspaceTab.tabId >= 0) {
     try {
       const tab = await chrome.tabs.get(lastKnownWorkspaceTab.tabId);
       if (tab && tab.url === lastKnownWorkspaceTab.url) {
         if (!tabAdmits(tabLockStates.get(lastKnownWorkspaceTab.tabId), isMonitor)) return lockedResult();
-        return await requestRoutineExecution(lastKnownWorkspaceTab.tabId, routineId, timeoutMs);
+        return await runInOpenTab(lastKnownWorkspaceTab.tabId, routineId, timeoutMs, isWorkflow);
       }
     } catch {
       // Tab no longer exists — fall through to (re)opening one below.
@@ -2302,7 +2331,7 @@ async function delegateRoutineExecution(routineId, timeoutMs = ROUTINE_EXEC_TIME
   const usable = live.find((l) => tabAdmits(l.state, isMonitor));
   if (usable) {
     rememberWorkspace({ tabId: usable.tab.id, url: usable.tab.url, wsId: lastKnownWorkspaceTab.wsId });
-    return requestRoutineExecution(usable.tab.id, routineId, timeoutMs);
+    return runInOpenTab(usable.tab.id, routineId, timeoutMs, isWorkflow);
   }
   // The user's own tab is locked and this is not a monitor: nothing to run it on, and
   // a background tab would be locked too.
@@ -2314,7 +2343,7 @@ async function delegateRoutineExecution(routineId, timeoutMs = ROUTINE_EXEC_TIME
 
   // Write an "attempt started" record BEFORE the long wait: if this worker is killed meanwhile,
   // the next alarm finds it and records the failure (recoverOrphanedAttempts).
-  const attempt = await startAttempt(routineId, lastKnownWorkspaceTab.wsId, lastKnownWorkspaceTab.url);
+  const attempt = await startAttempt(routineId, lastKnownWorkspaceTab.wsId, lastKnownWorkspaceTab.url, isWorkflow);
   let openedTab = null;
   try {
     try {
@@ -2437,8 +2466,9 @@ async function idbMutate(key, fn) {
 }
 
 /** Record that an attempt is starting, BEFORE the long wait, so a killed worker leaves a trace. */
-async function startAttempt(routineId, wsId, url) {
+async function startAttempt(routineId, wsId, url, isWorkflow = false) {
   const attempt = { routineId, wsId: wsId ?? null, at: Date.now(), tabId: null, url };
+  if (isWorkflow) attempt.workflow = true;
   activeAttempts.add(attemptKey(attempt));
   try { await idbMutate(ATTEMPTS_KEY, (cur) => [...(Array.isArray(cur) ? cur : []), attempt]); } catch { /* best-effort */ }
   return attempt;
@@ -2455,6 +2485,45 @@ async function setAttemptTab(attempt, tabId) {
 async function finishAttempt(attempt) {
   activeAttempts.delete(attemptKey(attempt));
   try { await idbMutate(ATTEMPTS_KEY, (cur) => (Array.isArray(cur) ? cur : []).filter((a) => attemptKey(a) !== attemptKey(attempt))); } catch { /* best-effort */ }
+}
+
+/**
+ * Use up a workflow's due time BEFORE it is sent to a page, in one readwrite transaction. Whatever happens after
+ * this (failure, timeout, a killed worker, a browser crash), the same due time cannot start the workflow again.
+ * @returns {Promise<boolean>} false when the routine was deleted or turned off meanwhile
+ */
+async function claimWorkflowRun(routineId, now) {
+  let claimed = false;
+  await idbMutate(ROUTINES_KEY, (cur) => {
+    const list = Array.isArray(cur) ? cur : [];
+    const r = list.find((c) => c && c.id === routineId);
+    if (!r || !r.enabled) return list;
+    r.state = r.state || {};
+    r.meta = r.meta || {};
+    delete r.state.failures;
+    delete r.state.retryAt;
+    if (r.trigger?.type === 'cron') r.state.lastCronMinute = Math.floor(now / 60000);
+    if (r.trigger?.type === 'interval' || r.meta.scheduleType === 'interval') r.meta.lastFired = now;
+    if (r.trigger?.type === 'once' || r.meta.scheduleType === 'once') r.meta.fired = true;
+    claimed = true;
+    return list;
+  });
+  return claimed;
+}
+
+/** Claim the due time, then run the workflow once, keeping this worker alive while the page works or waits for the person. */
+async function runWorkflowOnce(r, now) {
+  let claimed;
+  try { claimed = await claimWorkflowRun(r.id, now); } catch (e) {
+    return { success: false, error: `Not started: could not record the attempt (${e?.message || e})` };
+  }
+  if (!claimed) return null;
+  const keepAlive = setInterval(() => { try { Promise.resolve(chrome.runtime.getPlatformInfo?.()).catch(() => {}); } catch { /* best-effort */ } }, WORKFLOW_KEEPALIVE_MS);
+  try {
+    return await delegateRoutineExecution(r.id, routineTimeoutMs(r), false, true);
+  } finally {
+    clearInterval(keepAlive);
+  }
 }
 
 /**
@@ -2478,6 +2547,14 @@ async function applyRunOutcomes(db, ran, results, now, clearAttempts = []) {
         cur.state.lastRun = o.lastRun;
         cur.state.lastResult = o.lastResult;
         cur.state.runCount = (cur.state.runCount || 0) + 1;
+        if (o.failed && (o.workflow || isWorkflowRoutine(cur))) {
+          // Never retried: a click or form entry may have gone through. The due time was used up before the run
+          // started (claimWorkflowRun), so the next scheduled time is the only next try. Only report it.
+          delete cur.state.failures;
+          delete cur.state.retryAt;
+          if (typeof cur.wsId === 'string') newFailures.push({ wsId: cur.wsId, routineId: cur.id, at: o.lastRun, error: o.error });
+          continue;
+        }
         if (o.failed) {
           // Do not advance the schedule: retry at the next due attempt, with backoff.
           cur.state.failures = (cur.state.failures || 0) + 1;
@@ -2549,12 +2626,14 @@ async function recoverOrphanedAttempts(db) {
   }
 
   const now = Date.now();
-  const message = 'attempt interrupted: the extension stopped before the Clawser tab connected';
+  const interrupted = 'attempt interrupted: the extension stopped before the Clawser tab connected';
+  const workflowInterrupted = 'attempt interrupted: the extension stopped while this workflow was starting or running. It was not started again; check its last run in Clawser';
   const byRoutine = new Map();
   for (const a of orphans) byRoutine.set(a.routineId, a); // one failure per routine
   const ran = []; const results = [];
   for (const a of byRoutine.values()) {
-    ran.push({ id: a.routineId, lastRun: now, lastResult: `skipped: ${message}`, lastCronMinute: null, interval: false, once: false, failed: true, error: message });
+    const message = a.workflow === true ? workflowInterrupted : interrupted;
+    ran.push({ workflow: a.workflow === true, id: a.routineId, lastRun: now, lastResult: `skipped: ${message}`, lastCronMinute: null, interval: false, once: false, failed: true, error: message });
     results.push({ routineId: a.routineId, success: false, error: message, recovered: true, startedAt: a.at, nextRetryAt: null });
   }
   await applyRunOutcomes(db, ran, results, now, orphans);
@@ -2687,8 +2766,8 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
       // (Untagged routines predate the sync and run as before.)
       if (r.wsId != null && r.wsId !== currentWsId) continue;
 
-      // A failed attempt waits for its backoff, then retries regardless of the schedule.
-      if (Number.isFinite(r.state?.retryAt) && r.state.retryAt > 0) {
+      // A failed attempt waits for its backoff, then retries regardless of the schedule. (Never a workflow.)
+      if (!isWorkflowRoutine(r) && Number.isFinite(r.state?.retryAt) && r.state.retryAt > 0) {
         if (now >= r.state.retryAt) due.push(r);
         continue;
       }
@@ -2726,8 +2805,12 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     // stored array (the page may have added, paused, edited or deleted routines
     // while the slow run was going), never by writing back the array read above.
     const ran = [];
+    // Workflows go last: one can wait minutes for the person, and watch checks due now should not wait with it.
+    due.sort((a, b) => Number(isWorkflowRoutine(a)) - Number(isWorkflowRoutine(b)));
     for (const r of due) {
-      const res = await delegateRoutineExecution(r.id, routineTimeoutMs(r), isMonitorRoutine(r));
+      const workflow = isWorkflowRoutine(r);
+      const res = workflow ? await runWorkflowOnce(r, now) : await delegateRoutineExecution(r.id, routineTimeoutMs(r), isMonitorRoutine(r));
+      if (!res) continue; // turned off or deleted since the list was read
       const { success, error } = res;
       // The locked runner marks every reply locked:true; only its refusal ('locked') or our own
       // pre-check means "not run because locked". A real error keeps its message.
@@ -2744,10 +2827,11 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
         interval: r.meta?.scheduleType === 'interval' || r.trigger?.type === 'interval',
         once: r.meta?.scheduleType === 'once' || r.trigger?.type === 'once',
         failed,
+        workflow,
         error: failed ? clampText(String(error || 'failed'), 300) : null,
       });
-      const attempt = (r.state?.failures || 0) + 1;
-      results.push({ routineId: r.id, success, error, attempt, nextRetryAt: failed ? Date.now() + retryDelayMs(attempt, r) : null });
+      const attempt = workflow ? 1 : (r.state?.failures || 0) + 1;
+      results.push({ routineId: r.id, success, error, attempt, nextRetryAt: failed && !workflow ? Date.now() + retryDelayMs(attempt, r) : null });
       if (!success) console.warn(`[clawser-ext] Routine "${r.name || r.id}" not executed: ${error}`);
     }
 
@@ -3728,6 +3812,8 @@ async function handleUiMessage(msg, sender) {
       return btaskDraftFromPanel(msg);
     case 'btask_open':
       return btaskOpenClawser();
+    case 'btask_show_tasks':
+      return btaskShowTasks();
     case 'btask_sched_status':
       return { lockedSkipped: await getLockedSkip() };
     case 'btask_notice':
@@ -3875,6 +3961,29 @@ async function btaskOpenClawser() {
     await chrome.tabs.create({ url: `${custom || DEFAULT_CLAWSER_ORIGIN}/`, active: true });
     return { ok: true, opened: true };
   });
+}
+
+/**
+ * Bring the connected Clawser tab forward on its Browser tasks page, whose inbox opens each run. The address is built
+ * here from the workspace id that tab announces, on that tab's own origin; only the fragment changes, so the page does
+ * not reload. With no connected tab, Clawser is opened.
+ */
+async function btaskShowTasks() {
+  for (const tab of await findClawserTabs()) {
+    const ping = await sendToTab(tab.id, { type: 'clawser.btask.ping' }, BTASK_PING_TIMEOUT_MS);
+    if (ping.transport) continue;
+    const wsId = ping.result?.wsId;
+    if (isWorkspaceId(wsId) && ping.result.locked !== true) {
+      try {
+        const url = new URL(tab.url);
+        url.hash = `#workspace/${wsId}/btasks`;
+        await chrome.tabs.update(tab.id, { url: url.href });
+      } catch { /* bringing the tab forward still helps */ }
+    }
+    await focusTab(tab.id);
+    return { ok: true, opened: false };
+  }
+  return btaskOpenClawser();
 }
 
 function normalizeDefinitions(list) {

@@ -95,13 +95,22 @@ describe('side panel: tasks, inbox, last run', () => {
 });
 
 describe('side panel: entry actions', () => {
-  it('Create workflow only reports that it is not available yet', async () => {
+  it('Create workflow is live: single tab choice, preselects the active tab, sends a workflow draft', async () => {
     const p = loadSidepanel({ tabs: TABS, respond: connected });
     await p.tick(); await p.tick();
+    p.$('btn-workflow').click(); await p.tick();
+    assert.equal(p.$('picker').hidden, false);
+    assert.equal(p.$('picker-title').textContent, 'Create workflow');
+    const radios = p.$('tab-options').find((e) => e.attrs.type === 'radio');
+    assert.equal(radios.length, 3);
+    assert.equal(radios[0].checked, true);
     p.sentMessages.length = 0;
-    p.$('btn-workflow').click();
-    assert.match(p.$('status').textContent, /later release/i);
-    assert.equal(p.sentMessages.length, 0);
+    p.$('btn-send').click(); await p.tick(); await p.tick();
+    const draft = p.sentMessages.find((m) => m.action === 'btask_draft');
+    assert.equal(draft.kind, 'workflow');
+    assert.deepEqual(JSON.parse(JSON.stringify(draft.sources)), [{ kind: 'tab', tabId: 1 }]);
+    assert.match(p.$('status').textContent, /Clawser has your draft/);
+    assert.equal(p.doc.focused, p.$('btn-workflow'));
   });
 
   it('Watch page is live: single tab choice, preselects the active tab, sends a monitor draft', async () => {
@@ -378,5 +387,54 @@ describe('side panel: scheduler lock status', () => {
     const p = loadSidepanel({ tabs: TABS, respond: respondWith(false) });
     await p.tick(); await p.tick();
     assert.equal(p.$('sched-status').hidden, true);
+  });
+});
+
+describe('side panel: workflow tasks and their inbox entries', () => {
+  const notes = [
+    { id: 'w1', kind: 'attention', at: '2026-10-10T10:00:00Z', title: 'Outcome uncertain: Order form', body: 'Check the page', read: false, runId: 'run1', definitionId: 'wf1' },
+    { id: 'w2', kind: 'attention', at: '2026-10-10T09:00:00Z', title: 'Order form: needs your attention', body: 'Paused', read: true, runId: 'run2', definitionId: 'wf1' },
+    { id: 'x', kind: 'attention', at: '2026-10-10T08:00:00Z', title: 'Background checks could not run', body: '', read: true },
+  ];
+  const respond = (extra) => (m) => {
+    if (m.action === 'btask_inbox') return { result: { connected: true, notifications: notes } };
+    if (m.action === 'btask_list') return { result: { connected: true, definitions: [{ id: 'wf1', kind: 'workflow', name: 'Order form', updatedAt: 'x', lastRun: { id: 'run1', status: 'interrupted', finishedAt: '2026-10-10T10:00:00Z' } }] } };
+    return extra ?? { result: { ok: true, opened: false } };
+  };
+  const buttons = (p) => p.$('inbox-list').find((e) => e.tagName === 'BUTTON');
+
+  it('lists a workflow with its last run', async () => {
+    const p = loadSidepanel({ tabs: TABS, respond: respond() });
+    await p.tick(); await p.tick();
+    assert.match(p.$('task-list').children[0].textContent, /Order form.*workflow - Last run: Interrupted/);
+  });
+
+  it('shows workflow attention entries like any other, and entries with a run get a button to it', async () => {
+    const p = loadSidepanel({ tabs: TABS, respond: respond() });
+    await p.tick(); await p.tick();
+    const items = p.$('inbox-list').children;
+    assert.match(items[0].textContent, /^Needs attention: Outcome uncertain: Order form/);
+    assert.match(items[1].textContent, /^Needs attention: Order form: needs your attention/);
+    assert.equal(buttons(p).length, 2, 'the entry with no run has no button');
+    assert.match(buttons(p)[0].getAttribute('aria-label'), /Outcome uncertain: Order form/);
+    p.sentMessages.length = 0;
+    buttons(p)[0].click(); await p.tick();
+    assert.equal(p.sentMessages[0].action, 'btask_show_tasks');
+    assert.match(p.$('status').textContent, /Open the run from its inbox/);
+  });
+
+  it('a failure to open is said in words', async () => {
+    const p = loadSidepanel({ tabs: TABS, respond: respond({ error: 'no window' }) });
+    await p.tick(); await p.tick();
+    buttons(p)[0].click(); await p.tick(); await p.tick();
+    assert.match(p.$('status').textContent, /Could not open clawser: no window/);
+  });
+
+  it('an unchanged refresh keeps the same buttons, so keyboard focus is not lost', async () => {
+    const p = loadSidepanel({ tabs: TABS, respond: respond() });
+    await p.tick(); await p.tick();
+    const before = buttons(p)[0];
+    p.intervals[0].fn(); await p.tick(); await p.tick();
+    assert.equal(buttons(p)[0], before);
   });
 });

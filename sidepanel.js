@@ -32,9 +32,16 @@
       min: 1,
       multiple: false,
     },
+    workflow: {
+      title: 'Create workflow',
+      legend: 'Open tabs (choose one)',
+      hint: 'Choose the page the workflow starts on. Clawser opens the workflow editor with that page as the first step. You add the other steps and review them there before anything is saved or run.',
+      min: 1,
+      multiple: false,
+    },
   };
 
-  const RETURN_FOCUS = { compare: 'btn-compare', extract: 'btn-extract', watch: 'btn-watch' };
+  const RETURN_FOCUS = { compare: 'btn-compare', extract: 'btn-extract', watch: 'btn-watch', workflow: 'btn-workflow' };
 
   const KIND_LABELS = {
     change: 'Change detected',
@@ -54,11 +61,12 @@
     draft: 'Draft',
   };
 
-  let mode = null;               // 'compare' | 'extract' | null (picker closed)
+  let mode = null;               // a PICKERS key, or null (picker closed)
   let openTabs = [];             // http(s) tabs offered in the picker
   let selected = [];             // tab ids, in the order chosen
   let refreshSeq = 0;            // ignore out-of-date refresh replies
   let sending = false;
+  let shownInbox = null;         // JSON of the inbox entries on screen, null when the list is empty
 
   function say(text) { $('status').textContent = text; }
 
@@ -87,13 +95,18 @@
     return Number.isNaN(d.getTime()) ? '' : d.toLocaleString();
   }
 
+  function clearInbox() {
+    shownInbox = null;
+    $('inbox-list').replaceChildren();
+  }
+
   function renderDisconnected() {
     $('tasks-state').textContent = 'Open clawser to see your tasks.';
     $('inbox-state').textContent = 'Open clawser to see your inbox.';
     $('last-run').textContent = 'Last run status is unavailable until clawser is open.';
     $('btn-open-clawser').hidden = false;
     $('task-list').replaceChildren();
-    $('inbox-list').replaceChildren();
+    clearInbox();
   }
 
   function renderTasks(res) {
@@ -132,7 +145,7 @@
   function renderInbox(res) {
     if (res.error) {
       $('inbox-state').textContent = `Clawser could not read your inbox: ${res.error}`;
-      $('inbox-list').replaceChildren();
+      clearInbox();
       return;
     }
     const notes = res.notifications || [];
@@ -143,12 +156,32 @@
     if (changes) parts.push(`${changes} ${changes === 1 ? 'change' : 'changes'}`);
     if (attention) parts.push(`${attention} needs attention`);
     $('inbox-state').textContent = notes.length ? `${parts.join(', ')}.` : 'Your inbox is empty.';
+    // Entries hold a button: rebuild only when they changed, so the periodic refresh does not drop keyboard focus.
+    const key = JSON.stringify(notes);
+    if (key === shownInbox) return;
+    shownInbox = key;
     $('inbox-list').replaceChildren(...notes.map((n) => {
       const label = KIND_LABELS[n.kind];
-      return make('li', { class: n.read ? 'note' : 'note unread' },
+      const li = make('li', { class: n.read ? 'note' : 'note unread' },
         make('span', { class: 'title', text: label ? `${label}: ${n.title || '(no title)'}` : (n.title || '(no title)') }),
         make('span', { class: 'meta', text: [n.body, when(n.at)].filter(Boolean).join(' - ') }));
+      if (n.runId) {
+        const open = make('button', { type: 'button', 'aria-label': `See the run in clawser: ${n.title || '(no title)'}`, text: 'See the run in clawser' });
+        open.addEventListener('click', showTasks);
+        li.appendChild(open);
+      }
+      return li;
     }));
+  }
+
+  /** Clawser has no address for a single run yet, so this opens its Browser tasks page, where the inbox opens the run. */
+  async function showTasks() {
+    try {
+      const r = await call('btask_show_tasks');
+      say(r && r.opened ? 'Opening clawser...' : 'Clawser is showing your browser tasks. Open the run from its inbox.');
+    } catch (e) {
+      say(`Could not open clawser: ${e.message}`);
+    }
   }
 
   async function refreshNotice() {
@@ -190,7 +223,7 @@
     if (list.connected) renderTasks(list);
     else { $('tasks-state').textContent = 'Open clawser to see your tasks.'; $('task-list').replaceChildren(); }
     if (inbox.connected) renderInbox(inbox);
-    else { $('inbox-state').textContent = 'Open clawser to see your inbox.'; $('inbox-list').replaceChildren(); }
+    else { $('inbox-state').textContent = 'Open clawser to see your inbox.'; clearInbox(); }
   }
 
   // ── Tab picker ─────────────────────────────────────────────────
@@ -260,7 +293,7 @@
     try {
       const tabs = await chrome.tabs.query({});
       openTabs = tabs.filter((t) => typeof t.url === 'string' && /^https?:\/\//i.test(t.url) && Number.isInteger(t.id));
-      if (kind === 'extract' || kind === 'watch') {
+      if (!cfg.multiple) {
         const active = openTabs.find((t) => t.active && t.lastFocusedWindow) || openTabs.find((t) => t.active);
         if (active) selected = [active.id];
       }
@@ -315,7 +348,7 @@
   $('btn-compare').addEventListener('click', () => openPicker('compare'));
   $('btn-extract').addEventListener('click', () => openPicker('extract'));
   $('btn-watch').addEventListener('click', () => openPicker('watch'));
-  $('btn-workflow').addEventListener('click', () => say('Coming in a later release.'));
+  $('btn-workflow').addEventListener('click', () => openPicker('workflow'));
   $('btn-send').addEventListener('click', () => {
     if ($('btn-send').getAttribute('aria-disabled') === 'true') {
       const cfg = PICKERS[mode];
