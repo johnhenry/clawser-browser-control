@@ -4127,7 +4127,11 @@ const REC_MAX_VALUE = 2000;
 const REC_MAX_MS = 30 * 60000;
 /** A page load this soon after a recorded action is taken as its result; a later one as the person going to an address. */
 const REC_NAV_AFTER_STEP_MS = 5000;
-const REC_SECRET_PARAM = /token|session|secret|passw|pwd|signature|otp|jwt|credential|ticket|nonce|(^|[_.-])(code|sid|key|auth|sig|state)$|(api|access)key/i;
+const REC_SECRET_PARAM = /token|session|secret|passw|passcode|pwd|signature|otp|jwt|saml|assertion|credential|ticket|nonce|csrf|xsrf|verif|invite|magic|(^|[_.-])(code|sid|key|auth|sig|state|pin|hash|email|e-mail)$|(api|access|reset|login|auth)[_.-]?(key|code|id)/i;
+/** A value that is a signed token (JWT), whatever the parameter is called. */
+const REC_SECRET_VALUE = /^eyJ[\w-]{8,}\.[\w-]+/;
+/** Characters that are invisible or change the direction of text: they would make a label read as another one. */
+const REC_UNREADABLE = /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
 
 let recordingChain = Promise.resolve();
 
@@ -4168,16 +4172,16 @@ function recordableUrl(value) {
   const u = new URL(href);
   u.username = '';
   u.password = '';
-  for (const k of [...new Set([...u.searchParams.keys()])]) if (REC_SECRET_PARAM.test(k)) u.searchParams.delete(k);
+  for (const [k, v] of [...u.searchParams]) if (REC_SECRET_PARAM.test(k) || REC_SECRET_VALUE.test(v)) u.searchParams.delete(k);
   const inHash = new URLSearchParams(u.hash.replace(/^#[^?=&]*\?|^#/, ''));
-  if ([...inHash.keys()].some((k) => REC_SECRET_PARAM.test(k))) u.hash = '';
+  if ([...inHash].some(([k, v]) => REC_SECRET_PARAM.test(k) || REC_SECRET_VALUE.test(v))) u.hash = '';
   return u.href;
 }
 
 /** Everything a page-side script reports is rebuilt here, field by field. Returns null for anything unusable. */
 function cleanRecordedStep(raw) {
   if (!raw || typeof raw !== 'object' || !['click', 'fill', 'select'].includes(raw.type)) return null;
-  const usable = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]|\{\{/.test(v);
+  const usable = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max && !/[\u0000-\u001f\u007f]|\{\{/.test(v) && !REC_UNREADABLE.test(v);
   const step = { type: raw.type };
   if (usable(raw.selector, BTASK_MAX_SELECTOR)) step.selector = raw.selector;
   else if (raw.type === 'click' && usable(raw.text, REC_MAX_TEXT)) step.text = raw.text;
@@ -4221,7 +4225,11 @@ async function removeRecorder(tabId) {
   try { return await chrome.tabs.sendMessage(tabId, { type: REC_MARKER, action: 'teardown' }); } catch { return null; }
 }
 
-const injectRecorder = (tabId) => chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ['recorder.js'] });
+/** Resolves to true when the recorder says that it is on in that page: only then do the badge and the side panel say so. */
+async function injectRecorder(tabId) {
+  const r = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ['recorder.js'] });
+  return r?.[0]?.result === true;
+}
 
 /** Why this address cannot be recorded, or null when it can. */
 async function recordingRefusal(url) {
@@ -4250,7 +4258,7 @@ async function startRecording(tabId) {
   if (!r.ok) return r;
   // Outside the queue: recorder.js asks this worker whether it may start, which also needs the queue.
   try {
-    await injectRecorder(tabId);
+    if (!(await injectRecorder(tabId))) throw new Error('the recorder did not start there. Reload the page and try again.');
   } catch (e) {
     await withRecording(() => saveRecording(null));
     return { ok: false, error: `Could not record that page: ${e.message}` };
@@ -4266,6 +4274,7 @@ async function stopRecording(reason) {
   await withRecording(async (cur) => {
     if (!cur || cur.state !== 'recording' || cur.startedAt !== rec.startedAt) return;
     if (last?.step) addRecordedStep(cur, last.step, Date.now());
+    else if (last?.skipped) cur.skipped += 1;
     endRecording(cur, reason);
     await saveRecording(cur);
   });
@@ -4315,6 +4324,7 @@ async function handleRecorderMessage(msg, sender) {
     else if (msg.action === 'back') recordPageLoad(rec, sender.url || sender.tab.url, Date.now());
     else if (msg.action === 'stop') {
       if (msg.step) addRecordedStep(rec, msg.step, Date.now());
+      else if (msg.skipped) rec.skipped += 1;
       endRecording(rec, 'You stopped the recording on the page.');
     } else return no;
     await saveRecording(rec);
@@ -4363,7 +4373,17 @@ async function followRecordedTab(tabId, tab) {
     await saveRecording(rec);
     return !refusal && !samePage;
   });
-  if (go) await injectRecorder(tabId);
+  if (!go) return;
+  const started = await injectRecorder(tabId).catch(() => false);
+  if (started) return;
+  // Already on its way to another page: that one is followed when it has loaded.
+  const now = await chrome.tabs.get(tabId).catch(() => null);
+  if (!now || now.url !== current.url || now.status === 'loading') return;
+  await withRecording(async (rec) => {
+    if (!rec || rec.state !== 'recording' || rec.tabId !== tabId) return;
+    endRecording(rec, 'The recording stopped because the recorder could not start on the next page. The steps up to there are kept.');
+    await saveRecording(rec);
+  });
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {

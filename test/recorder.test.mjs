@@ -9,59 +9,97 @@ const SRC = readFileSync(new URL('../recorder.js', import.meta.url), 'utf8');
 const tick = () => new Promise((r) => setImmediate(r));
 const plain = (v) => JSON.parse(JSON.stringify(v));
 
+/** What the recorder needs of the DOM. As in a browser, the properties are on the prototypes and an own property can hide them. */
 class El {
+  #tag; #attrs; #kids = []; #parent = null; #text;
   constructor(tag, attrs = {}, kids = [], text = '') {
-    this.nodeType = 1; this.tagName = tag.toUpperCase(); this.attrs = { ...attrs }; this.children = []; this._text = text;
-    this.value = attrs.value ?? ''; this.labels = []; this.parentElement = null; this.isContentEditable = 'contenteditable' in attrs; this.listeners = {};
+    this.#tag = tag.toUpperCase(); this.#attrs = { ...attrs }; this.#text = text;
+    this.value = attrs.value ?? ''; this.labels = []; this.listeners = {}; this.shadow = null;
     for (const k of kids) this.appendChild(k);
   }
-  get id() { return this.attrs.id || ''; }
-  get type() { return this.tagName === 'INPUT' ? (this.attrs.type || 'text') : this.tagName === 'BUTTON' ? (this.attrs.type || 'submit') : undefined; }
-  get parentNode() { return this.parentElement; }
-  get textContent() { return this._text + this.children.map((c) => c.textContent).join(''); }
-  set textContent(v) { this._text = v; }
-  getAttribute(n) { return n in this.attrs ? String(this.attrs[n]) : null; }
-  setAttribute(n, v) { this.attrs[n] = String(v); }
-  removeAttribute(n) { delete this.attrs[n]; }
-  appendChild(c) { c.parentElement = this; this.children.push(c); return c; }
-  removeChild(c) { this.children = this.children.filter((x) => x !== c); c.parentElement = null; }
+  get attrs() { return this.#attrs; }
+  get nodeType() { return 1; }
+  get tagName() { return this.#tag; }
+  get children() { return this.#kids; }
+  get parentElement() { return this.#parent; }
+  get parentNode() { return this.#parent; }
+  get shadowRoot() { return null; }
+  get isContentEditable() { return 'contenteditable' in this.#attrs; }
+  get isConnected() { let n = this; while (n.#parent) n = n.#parent; return n.#tag === 'HTML'; }
+  get id() { return this.#attrs.id || ''; }
+  get type() { return this.#tag === 'INPUT' ? (this.#attrs.type || 'text') : this.#tag === 'BUTTON' ? (this.#attrs.type || 'submit') : undefined; }
+  get textContent() { return this.#text + this.#kids.map((c) => c.textContent).join(''); }
+  set textContent(v) { this.#text = v; }
+  getAttribute(n) { return n in this.#attrs ? String(this.#attrs[n]) : null; }
+  setAttribute(n, v) { this.#attrs[n] = String(v); }
+  removeAttribute(n) { delete this.#attrs[n]; }
+  appendChild(c) { c.remove(); c.#parent = this; this.#kids.push(c); return c; }
+  remove() { if (this.#parent) this.#parent.#kids = this.#parent.#kids.filter((x) => x !== this); this.#parent = null; }
+  getRootNode() { return {}; }
   addEventListener(t, fn) { this.listeners[t] = fn; }
   attachShadow() { this.shadow = new El('shadow'); return this.shadow; }
-  closest() { for (let n = this; n; n = n.parentElement) if (['A', 'BUTTON', 'INPUT', 'LABEL', 'SUMMARY'].includes(n.tagName) || n.attrs.role) return n; return null; }
-  querySelectorAll(sel) { const tags = sel.toUpperCase().split(', '); return this.all().filter((n) => tags.includes(n.tagName)); } // tag lists only
-  all() { return this.children.flatMap((c) => [c, ...c.all()]); }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 10, height: 10 }; }
+  matches(sel) { return sel === ':popover-open' ? !!this.popoverOpen : false; }
+  showPopover() { this.popoverOpen = true; this.shown = (this.shown || 0) + 1; }
+  hidePopover() { this.popoverOpen = false; }
+  is(sel) {
+    const m = /^([a-z]*)(?:\[([a-z-]+)(?:="([^"]*)"(?: i)?)?\])?(:modal)?$/.exec(sel);
+    if (!m) throw new Error('selector not supported here: ' + sel);
+    return (!m[1] || this.#tag === m[1].toUpperCase()) && (!m[2] || (m[3] === undefined ? m[2] in this.#attrs : String(this.#attrs[m[2]] ?? '').toLowerCase() === m[3])) && (!m[4] || this.modal === true);
+  }
+  closest(sel) { for (let n = this; n; n = n.#parent) if (sel.split(', ').some((x) => n.is(x))) return n; return null; }
+  querySelectorAll(sel) { return this.all().filter((n) => sel.split(', ').some((x) => n.is(x))); }
+  all() { return this.#kids.flatMap((c) => [c, ...c.all()]); }
 }
 const el = (...a) => new El(...a);
 
-async function boot(kids, { recording = true, reply = { recording: true } } = {}) {
+async function boot(kids, { recording = true, reply = { recording: true }, globals = {}, documentProps = {} } = {}) {
   const body = el('body', {}, kids);
   const html = el('html', {}, [body]);
+  const page = { active: null, top: null, host: () => html.all().find((c) => c.shadow) };
   const sent = []; const win = {}; let onMessage = null; const intervals = []; const timers = new Map();
+  const own = (n, k) => Object.getOwnPropertyDescriptor(El.prototype, k).get.call(n);
   const match = (n, sel) => {
     let m;
-    if ((m = /^#(.+)$/.exec(sel))) return n.id === m[1];
-    if ((m = /^([a-z]*)\[([a-z-]+)="(.*)"\]$/.exec(sel))) return (!m[1] || n.tagName.toLowerCase() === m[1]) && n.getAttribute(m[2]) === m[3];
-    if ((m = /^([a-z0-9]+):nth-of-type\((\d+)\)$/.exec(sel))) return n.tagName.toLowerCase() === m[1] && n.parentElement.children.filter((c) => c.tagName === n.tagName).indexOf(n) + 1 === Number(m[2]);
-    return n.tagName.toLowerCase() === sel;
+    if ((m = /^#(.+)$/.exec(sel))) return own(n, 'id') === m[1];
+    if ((m = /^([a-z]*)\[([a-z-]+)="(.*)"\]$/.exec(sel))) return (!m[1] || own(n, 'tagName').toLowerCase() === m[1]) && El.prototype.getAttribute.call(n, m[2]) === m[3];
+    if ((m = /^([a-z0-9]+):nth-of-type\((\d+)\)$/.exec(sel))) return own(n, 'tagName').toLowerCase() === m[1] && own(own(n, 'parentElement'), 'children').filter((c) => own(c, 'tagName') === own(n, 'tagName')).indexOf(n) + 1 === Number(m[2]);
+    return own(n, 'tagName').toLowerCase() === sel;
   };
   const query = (sel) => {
+    if (sel === 'input[type="password" i]') return html.querySelectorAll(sel);
     const parts = sel.split(' > ');
-    return html.all().filter((n) => { let x = n; for (let i = parts.length - 1; i >= 0; i--) { if (!x || !match(x, parts[i])) return false; x = x.parentElement; } return true; });
+    return html.all().filter((n) => { let x = n; for (let i = parts.length - 1; i >= 0; i--) { if (!x || !match(x, parts[i])) return false; x = own(x, 'parentElement'); } return true; });
   };
-  const window = { addEventListener: (t, fn) => { win[t] = fn; }, removeEventListener: (t) => { delete win[t]; } };
-  vm.runInContext(SRC, vm.createContext({
+  const listeners = [];
+  const relist = () => { for (const t of Object.keys(win)) delete win[t]; for (const [t] of listeners) win[t] = (ev) => { for (const [x, fn] of [...listeners]) if (x === t) fn({ type: t, ...ev }); }; };
+  const window = {
+    innerWidth: 100, innerHeight: 100, ...globals,
+    addEventListener: (t, fn) => { listeners.push([t, fn]); relist(); },
+    removeEventListener: (t, fn) => { const i = listeners.findIndex((l) => l[0] === t && l[1] === fn); if (i >= 0) listeners.splice(i, 1); relist(); },
+  };
+  class Doc {
+    get documentElement() { return html; }
+    get activeElement() { return page.active; }
+    createElement(t) { return el(t); }
+    querySelectorAll(sel) { return query(sel); }
+    getElementById(id) { return html.all().find((n) => n.id === id) || null; }
+    elementFromPoint() { return page.top ? page.top() : page.host(); }
+  }
+  const started = vm.runInContext(SRC, vm.createContext({
     window, setInterval: (fn) => { intervals.push(fn); return 1; }, clearInterval() {}, setTimeout: (fn) => { timers.set(timers.size + 1, fn); return timers.size; }, clearTimeout: (id) => { timers.delete(id); },
-    document: { documentElement: html, createElement: (t) => el(t), querySelectorAll: query, getElementById: (id) => html.all().find((n) => n.id === id) || null },
+    document: Object.assign(new Doc(), documentProps), Document: Doc, Node: El, Element: El, HTMLElement: El,
     chrome: { runtime: { id: 'ext', sendMessage: async (m) => { sent.push(m); return m.action === 'hello' && sent.length === 1 ? { recording } : reply; }, onMessage: { addListener: (fn) => { onMessage = fn; }, removeListener: () => { onMessage = null; } } } },
   }));
   await tick();
   const fire = (type, target, extra = {}) => win[type]?.({ isTrusted: true, target, composedPath: () => [target], ...extra });
-  const typeIn = (node, value) => { fire('focusin', node); node.value = value; fire('input', node); fire('change', node); };
+  const key = (node, k = 'a') => fire('keydown', node, { key: k });
+  const typeIn = (node, value) => { fire('focusin', node); key(node); node.value = value; fire('input', node); fire('change', node); };
   const later = () => { for (const [id, fn] of [...timers]) { timers.delete(id); fn(); } };
   const count = (action) => sent.filter((m) => m.action === action).length;
   const steps = () => plain(sent.filter((m) => m.action === 'step').map((m) => m.step));
-  const host = () => html.children.find((c) => c.shadow);
-  return { html, body, sent, win, window, fire, typeIn, later, count, steps, host, intervals, message: (m, sender = { id: 'ext' }) => { let r; onMessage?.(m, sender, (x) => { r = x; }); return r; } };
+  const host = page.host;
+  return { page, started, key, html, body, sent, win, window, fire, typeIn, later, count, steps, host, intervals, message: (m, sender = { id: 'ext' }) => { let r; onMessage?.(m, sender, (x) => { r = x; }); return r; } };
 }
 
 describe('recorder: nothing happens unless this tab is being recorded', () => {
@@ -102,14 +140,14 @@ describe('recorder: ordinary steps', () => {
     const field = el('input', { id: 'q' }); const btn = el('button', { id: 'go' });
     const p = await boot([field, btn]);
     p.fire('click', field);
-    field.value = 'x'; p.fire('input', field);
+    p.key(field); field.value = 'x'; p.fire('input', field);
     p.fire('click', btn);
     assert.deepEqual(p.steps().map((s) => s.type), ['fill', 'click']);
   });
   it('rich text is noted without its text', async () => {
     const ed = el('div', { id: 'ed', contenteditable: '' }, [], 'private note');
     const p = await boot([ed]);
-    p.fire('input', ed); p.fire('focusout', ed);
+    p.key(ed); p.fire('input', ed); p.fire('focusout', ed);
     assert.deepEqual(p.steps(), [{ type: 'fill', selector: '#ed' }]);
   });
 });
@@ -119,7 +157,7 @@ describe('recorder: the Enter key', () => {
   const setup = async (kids) => {
     const field = el('input', { id: 'q' }); const form = el('form', {}, [field, ...kids]); field.form = form;
     const p = await boot([form]);
-    p.fire('focusin', field); field.value = 'tea'; p.fire('input', field);
+    p.fire('focusin', field); p.key(field); field.value = 'tea'; p.fire('input', field);
     return { field, p };
   };
   it('reports the text before the page can empty the field, and that no step stands for the key', async () => {
@@ -164,7 +202,7 @@ describe('recorder: the Enter key', () => {
   it('a secret stays secret', async () => {
     const f = el('input', { id: 'pw', type: 'password' });
     const p = await boot([f]);
-    f.value = 'hunter22'; p.fire('input', f); p.fire('keydown', f, enter);
+    p.key(f); f.value = 'hunter22'; p.fire('input', f); p.fire('keydown', f, enter);
     assert.deepEqual(p.steps(), [{ type: 'fill', selector: '#pw' }]);
   });
 });
@@ -201,7 +239,7 @@ describe('recorder: the page cannot act for the person', () => {
   it('a removed or hidden indicator comes back', async () => {
     const p = await boot([]);
     const h = p.host();
-    p.html.removeChild(h); h.setAttribute('style', 'display:none'); h.setAttribute('hidden', '');
+    h.remove(); h.setAttribute('style', 'display:none'); h.setAttribute('hidden', '');
     p.intervals[0]();
     assert.equal(p.host(), h);
     assert.match(h.getAttribute('style'), /display: block !important/);
@@ -247,7 +285,7 @@ describe('recorder: secret values never leave the page', () => {
     const f = el('input', { id: 'x', type: 'password' });
     const p = await boot([f]);
     p.fire('focusin', f); f.attrs.type = 'text';
-    f.value = SECRET; p.fire('input', f); p.fire('change', f);
+    p.key(f); f.value = SECRET; p.fire('input', f); p.fire('change', f);
     assert.equal('value' in p.steps()[0], false);
   });
   it('a card number typed into an unmarked field is left out', async () => {
@@ -266,9 +304,78 @@ describe('recorder: secret values never leave the page', () => {
   it('the text still being typed when the recording is stopped follows the same rule', async () => {
     const f = el('input', { id: 'x', type: 'password' });
     const p = await boot([f]);
-    f.value = SECRET; p.fire('input', f);
+    p.key(f); f.value = SECRET; p.fire('input', f);
     assert.deepEqual(plain(p.message({ type: '__clawser_ext_rec__', action: 'teardown' })), { step: { type: 'fill', selector: '#x' } });
     assert.equal(p.host(), undefined);
+  });
+  it('a text box put in the place of a password box is treated like it', async () => {
+    for (const attrs of [{ name: 'login' }, { id: 'login' }, {}]) {
+      const old = el('input', { type: 'password', ...attrs }); const box = el('div', { id: 'box' }, [old]); const eye = el('button', { id: 'eye' });
+      const p = await boot([box, eye]);
+      p.fire('click', eye);
+      old.remove(); const now = el('input', { type: 'text', ...attrs }); box.appendChild(now);
+      p.typeIn(now, SECRET);
+      assert.equal('value' in p.steps().at(-1), false, JSON.stringify(attrs));
+      assert.ok(!JSON.stringify(p.sent).includes(SECRET));
+    }
+  });
+  it('codes and card data, by the words around the field and in several languages', async () => {
+    const fields = [
+      [{ name: 'code' }], [{ id: 'x' }, 'Enter the 6-digit code'], [{ id: 'x' }, 'Enter the 6-digit code we sent to your phone'], [{ name: 'code' }, 'Enter the 6-digit code'],
+      [{ name: 'exp-month' }], [{ name: 'exp-year' }], [{ name: 'expYear' }], [{ placeholder: 'MM/YY' }], [{ placeholder: 'MM / YYYY' }], [{ placeholder: 'MM.JJ' }], [{ placeholder: 'MM/AA' }],
+      [{ id: 'x' }, 'Bestätigungscode'], [{ id: 'x' }, '6-stelliger Code'], [{ id: 'x' }, 'Kennwort'], [{ id: 'x' }, 'Mot de passe'], [{ id: 'x' }, 'Contraseña'], [{ id: 'x' }, 'Código de verificación'],
+      [{ id: 'x' }, 'Code à 6 chiffres'], [{ id: 'x' }, 'Numéro de carte'], [{ id: 'x' }, 'Número de tarjeta'], [{ id: 'x' }, 'Kartennummer'], [{ id: 'x' }, 'Пароль'], [{ id: 'x' }, 'Код подтверждения'], [{ id: 'x' }, 'Срок действия'],
+      [{ id: 'x' }, 'パスワード'], [{ id: 'x' }, '認証コード'], [{ id: 'x' }, '验证码'], [{ id: 'x' }, '비밀번호'], [{ id: 'x' }, 'Senha'],
+    ];
+    for (const [attrs, label] of fields) {
+      const f = el('input', attrs); if (label) f.labels = [el('label', {}, [], label)];
+      const p = await boot([f]);
+      p.typeIn(f, '123456');
+      assert.equal('value' in p.steps()[0], false, JSON.stringify([attrs, label]));
+    }
+  });
+  it('the text before a field without a label counts when it asks for a code', async () => {
+    const f = el('input', { id: 'x' });
+    const p = await boot([el('div', {}, [el('p', {}, [], 'Enter the 6-digit code we sent you'), el('div', {}, [f])])]);
+    p.typeIn(f, '123456');
+    assert.equal('value' in p.steps()[0], false);
+  });
+  it('more ordinary codes and dates are recorded', async () => {
+    for (const attrs of [{ name: 'zip_code' }, { name: 'countryCode' }, { placeholder: 'Promo code' }, { placeholder: 'Code postal' }, { placeholder: 'MM/DD/YYYY' }, { placeholder: 'DD.MM.YYYY' }, { name: 'productCode' }, { placeholder: '5-digit ZIP code' }, { name: 'encoder' }]) {
+      const f = el('input', { id: 'x', ...attrs });
+      const p = await boot([f]);
+      p.typeIn(f, '12345');
+      assert.equal(p.steps()[0].value, '12345', JSON.stringify(attrs));
+    }
+  });
+  it('a card number is left out with any separators and inside other text; other long numbers are not', async () => {
+    for (const [v, kept] of [['4242.4242.4242.4242', false], ['4242-4242-4242-4242', false], ['card 4242 4242 4242 4242 exp 12/30', false], ['tel 5551234 card:4242424242424242.', false], ['order 1234567890123', true], ['+49 170 1234567', true]]) {
+      const f = el('textarea', { id: 'x' });
+      const p = await boot([f]);
+      p.typeIn(f, v);
+      assert.equal('value' in p.steps()[0], kept, v);
+    }
+  });
+  it('no kind of number pad key is recorded, nor a selector that tells which', async () => {
+    const pad = (n) => el('div', { id: 'pad' }, Array.from({ length: n }, () => el('button', {}, [el('img')])));
+    const keys = [
+      el('input', { type: 'button', id: 'k7', value: '7' }), el('button', { id: 'k2' }, [], '2 ABC'), el('button', { id: 'a' }, [el('span', {}, [], '9'), el('span', {}, [], 'wxyz')]),
+      el('button', { id: 'b' }, [el('img', { src: '/img/key-5.png' })]), el('button', { id: 'c' }, [el('img', { alt: '5' })]), el('input', { type: 'image', id: 'd', src: '5.svg' }), el('button', { 'data-testid': 'digit-4' }),
+      el('button', { id: 'e', 'aria-label': 'Digit 3' }), el('div', { 'data-value': '8' }), pad(12).children[4],
+    ];
+    for (const k of keys) {
+      const p = await boot([k.parentElement || k]);
+      p.fire('click', k.children[1] || k);
+      assert.deepEqual(p.steps(), [], JSON.stringify([k.attrs, k.textContent]));
+      assert.equal(p.count('skipped'), 1);
+    }
+  });
+  it('ordinary buttons with numbers in their names are recorded', async () => {
+    for (const k of [el('button', { id: 'button2' }, [], 'Save'), el('button', { id: 'x' }, [], '2 items'), el('button', { id: 'x', 'aria-label': 'Menu' }, [el('img')]), el('button', { id: 'x', 'data-value': '3' }, [], 'Medium'), el('button', { id: 'x' }, [], '15')]) {
+      const p = await boot([k]);
+      p.fire('click', k);
+      assert.equal(p.steps().length, 1, JSON.stringify([k.attrs, k.textContent]));
+    }
   });
   it('ordinary words that only look similar are recorded', async () => {
     for (const name of ['shipping', 'opinion', 'city', 'keyword', 'discount']) {
@@ -277,5 +384,125 @@ describe('recorder: secret values never leave the page', () => {
       p.typeIn(f, 'v');
       assert.equal(p.steps()[0].value, 'v', name);
     }
+  });
+});
+
+describe('recorder: names in the page that hide built-in properties', () => {
+  /** A form whose fields are called like DOM properties. */
+  const oddForm = (kids) => {
+    const field = el('input', { type: 'hidden', name: 'id' });
+    const form = el('form', {}, [field, ...kids]);
+    for (const n of ['id', 'tagName', 'children', 'parentElement', 'nodeType', 'getAttribute', 'closest', 'querySelectorAll', 'textContent', 'isContentEditable']) Object.defineProperty(form, n, { value: field });
+    return form;
+  };
+  it('steps in such a form are recorded', async () => {
+    const q = el('input', { name: 'q' }); const b = el('button', { type: 'button' }, [], 'Go');
+    const p = await boot([el('div', { id: 'box' }, [oddForm([q, b])])]);
+    p.typeIn(q, 'tea'); p.fire('click', b);
+    assert.deepEqual(p.steps(), [
+      { type: 'fill', selector: '#box > form:nth-of-type(1) > input:nth-of-type(2)', value: 'tea' },
+      { type: 'click', selector: '#box > form:nth-of-type(1) > button:nth-of-type(1)' },
+    ]);
+  });
+  it('typed text that is no step any more is counted when the recording stops, and the notice goes away', async () => {
+    const f = el('input', { id: 'x' });
+    const p = await boot([f]);
+    p.key(f); f.value = 'a'; p.fire('input', f);
+    Object.defineProperty(f, 'value', { get() { throw new Error('odd'); } });
+    assert.deepEqual(plain(p.message({ type: '__clawser_ext_rec__', action: 'teardown' })), { skipped: true });
+    assert.equal(p.host(), undefined);
+    assert.deepEqual(Object.keys(p.win), []);
+  });
+  it('an action that fails to become a step is counted', async () => {
+    const f = el('select', { id: 'x' });
+    const p = await boot([f]);
+    Object.defineProperty(f, 'value', { get() { throw new Error('odd'); } });
+    p.fire('change', f);
+    assert.deepEqual(p.steps(), []);
+    assert.equal(p.count('skipped'), 1);
+  });
+  it('named elements of the document do not get in the way, and one called like the flag does not stop the recorder', async () => {
+    const other = el('img'); const b = el('button', { id: 'b' });
+    const p = await boot([b], { globals: { __clawserRecorder: other }, documentProps: { querySelectorAll: other, getElementById: other, createElement: other } });
+    assert.equal(await p.started, true);
+    p.fire('click', b);
+    assert.deepEqual(p.steps(), [{ type: 'click', selector: '#b' }]);
+  });
+  it('says whether it started', async () => {
+    assert.equal(await (await boot([])).started, true);
+    assert.equal(await (await boot([], { recording: false })).started, false);
+    assert.equal(await (await boot([], { globals: { __clawserRecorder: true } })).started, true, 'already here');
+  });
+});
+
+describe('recorder: text that the person did not write', () => {
+  const filledIn = (p, f, v, extra = { inputType: 'insertText' }) => { f.value = v; p.fire('input', f, extra); p.fire('change', f); };
+  it('is no step, and is counted once', async () => {
+    const f = el('input', { id: 'x' });
+    const p = await boot([f]);
+    filledIn(p, f, 'a'); filledIn(p, f, 'ab', {});
+    assert.deepEqual(p.steps(), []);
+    assert.equal(p.count('skipped'), 1);
+  });
+  it('keys that write nothing, and keys in another field, do not count', async () => {
+    const f = el('input', { id: 'x' }); const g = el('input', { id: 'y' });
+    const p = await boot([f, g]);
+    p.key(g);
+    for (const x of [{ key: 'Tab' }, { key: 'Shift' }, { key: 'c', ctrlKey: true }, { key: 'c', metaKey: true }, { key: 'a', isTrusted: false }]) p.fire('keydown', f, x);
+    filledIn(p, f, 'a');
+    assert.deepEqual(p.steps(), []);
+  });
+  it('a key, paste, drop or composition in the field does', async () => {
+    for (const type of ['keydown', 'paste', 'drop', 'compositionstart']) {
+      const f = el('input', { id: 'x' });
+      const p = await boot([f]);
+      p.fire(type, f, { key: 'a' }); filledIn(p, f, 'v');
+      assert.equal(p.steps()[0]?.value, 'v', type);
+    }
+  });
+  it('a date picked with the mouse is recorded', async () => {
+    const f = el('input', { id: 'x', type: 'date' });
+    const p = await boot([f]);
+    filledIn(p, f, '2027-01-02', {});
+    assert.equal(p.steps()[0].value, '2027-01-02');
+  });
+});
+
+describe('recorder: the notice stays on top', () => {
+  it('is raised again when something covers it, and goes into a modal dialog', async () => {
+    const dialog = el('dialog', { open: '' });
+    const p = await boot([dialog]);
+    const box = p.host().shadow.children[0];
+    assert.equal(box.popoverOpen, true);
+    const before = box.shown;
+    p.win.toggle({}); assert.equal(box.shown, before, 'left alone while it is visible');
+    p.page.top = () => (p.host().parentElement === dialog ? p.host() : dialog); dialog.modal = true;
+    p.win.toggle({});
+    assert.ok(box.shown > before);
+    assert.equal(p.host().parentElement, dialog);
+    dialog.remove(); p.page.top = null;
+    p.intervals[0]();
+    assert.equal(p.html.children.some((c) => c.shadow), true, 'back on the page');
+  });
+});
+
+describe('recorder: other things that are counted or cleaned', () => {
+  it('going into a frame is counted', async () => {
+    const p = await boot([el('iframe')]);
+    p.page.active = p.body.children[0];
+    p.win.blur({ isTrusted: true, target: p.window });
+    p.later();
+    assert.equal(p.count('skipped'), 1);
+    p.page.active = p.body;
+    p.win.blur({ isTrusted: true, target: p.window });
+    p.later();
+    assert.equal(p.count('skipped'), 1);
+  });
+  it('invisible and direction characters are left out of labels', async () => {
+    const links = [1, 2].map(() => el('a', { href: '#', 'aria-label': 'Pay\u202eon' }, [], '\u202eyaP\u200b'));
+    let deep = el('div', {}, links); for (let i = 0; i < 14; i++) deep = el('div', {}, [deep]);
+    const p = await boot([deep]);
+    p.fire('click', links[0]);
+    assert.deepEqual(p.steps(), [{ type: 'click', text: 'yaP' }]);
   });
 });

@@ -42,7 +42,7 @@
     record: {
       title: 'Record workflow',
       legend: 'Open tabs (choose one)',
-      hint: 'While recording is on, your clicks, the text you type and the options you choose in this one tab are noted as steps, and the page shows that it is on. Passwords, payment details and one-time codes are never noted. Nothing leaves the extension until you check the steps here and send them to clawser.',
+      hint: 'While recording is on, your clicks, the text you type and the options you choose in this one tab are noted as steps, and the page shows that it is on. Passwords, payment details and one-time codes are left out where the extension recognises them. It can miss some, so check every step. Nothing leaves the extension until you check the steps here and send them to clawser.',
       min: 1,
       multiple: false,
       submit: 'Start recording',
@@ -359,11 +359,12 @@
   let shownRecording = null; // JSON of the recording on screen
 
   function describeStep(s) {
+    const readable = (t) => String(t).replace(/[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g, ''); // nothing that turns the text around
     const where = s.selector ? s.selector : `"${s.text}"`;
     if (s.type === 'open') return `Open ${s.url}`;
     if (s.type === 'wait') return `Wait for ${where}`;
     if (s.type === 'click') return `Click ${where}`;
-    const value = 'value' in s ? `"${s.value}"` : 'a value you enter in clawser (not recorded)';
+    const value = 'value' in s ? `"${readable(s.value)}"` : 'a value you enter in clawser (not recorded)';
     return s.type === 'select' ? `Choose ${value} in ${where}` : `Fill ${where} with ${value}`;
   }
 
@@ -381,7 +382,7 @@
       ? `Recording your actions in "${rec.title || rec.url}".`
       : `${rec.reason || 'Stopped.'} Check the steps, remove any you do not want, then send them. Nothing has been sent yet.`;
     $('rec-skipped').hidden = !rec.skipped;
-    $('rec-skipped').textContent = rec.skipped ? `${rec.skipped} ${rec.skipped === 1 ? 'action was' : 'actions were'} not recorded: the extension could not point at the element, it was the Enter key, or it could have been a code or a file.` : '';
+    $('rec-skipped').textContent = rec.skipped ? `${rec.skipped} ${rec.skipped === 1 ? 'action was' : 'actions were'} not recorded: the extension could not point at the element, it was the Enter key or something inside a frame, the browser or the page filled in the field, or it could have been a code or a file.` : '';
     $('btn-rec-stop').hidden = !on;
     $('btn-rec-send').hidden = on;
     $('rec-steps').replaceChildren(...rec.steps.map((s) => {

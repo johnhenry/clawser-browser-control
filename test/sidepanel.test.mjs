@@ -457,7 +457,7 @@ describe('side panel: recording a workflow', () => {
     assert.equal(p.$('recording').hidden, true);
     p.$('btn-record').click(); await p.tick();
     assert.equal(p.$('btn-send').textContent, 'Start recording');
-    assert.match(p.$('picker-hint').textContent, /Passwords, payment details and one-time codes are never noted/);
+    assert.match(p.$('picker-hint').textContent, /left out where the extension recognises them\. It can miss some, so check every step/);
     assert.equal(p.sentMessages.some((m) => m.action === 'rec_start'), false);
     p.$('btn-send').click(); await p.tick(); await p.tick();
     assert.equal(p.sentMessages.find((m) => m.action === 'rec_start').tabId, 1);

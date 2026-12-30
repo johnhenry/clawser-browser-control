@@ -10,7 +10,7 @@ const SHOP = 'https://shop.test/cart';
 const plain = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
 const settle = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setImmediate(r)); };
 
-function boot({ url = SHOP, classes = ['read', 'interact'], draftReply = { accepted: true }, storage, inject, pending = null, restartOf } = {}) {
+function boot({ url = SHOP, classes = ['read', 'interact'], draftReply = { accepted: true }, storage, inject, starts = true, last, pending = null, restartOf } = {}) {
   const page = { alive: false }; // the recorder still sits in the page (nothing was loaded)
   const injected = []; const torn = []; const drafts = [];
   let current = { id: 3, windowId: 1, url, title: 'Cart' };
@@ -20,13 +20,13 @@ function boot({ url = SHOP, classes = ['read', 'interact'], draftReply = { accep
       query: async () => [{ id: 9, url: 'https://clawser.erisera.com/#workspace/ws1' }],
       sendMessage: async (tabId, m) => {
         if (m.type === REC && m.action === 'ping') { if (!page.alive) throw new Error('Could not establish connection'); return { recording: true }; }
-        if (m.type === REC) { torn.push(tabId); return { step: pending }; }
+        if (m.type === REC) { torn.push(tabId); return last ?? { step: pending }; }
         if (m.request.type === 'clawser.btask.ping') return { result: { pong: true, wsId: 'ws1' } };
         drafts.push(plain(m.request));
         return { result: draftReply };
       },
     },
-    scripting: { executeScript: async (o) => { if (inject) throw new Error(inject); if (o.files?.[0] === 'recorder.js') injected.push(plain(o)); return [{}]; } },
+    scripting: { executeScript: async (o) => { if (inject) throw new Error(inject); if (o.files?.[0] === 'recorder.js') injected.push(plain(o)); return [{ result: page.starts ?? starts }]; } },
   }, { sessionStore: restartOf?.b.sessionStore, badge: restartOf?.b.badge, storage: storage ?? { siteGrants: { 'https://shop.test': { grantedAt: 1, classes }, 'https://a.test': { grantedAt: 1, classes } } } });
   const ui = async (action, extra) => { const r = await b.sendUi({ action, ...extra }, PANEL); return plain(r.result ?? r); };
   const from = (action, extra = {}, sender = {}) => new Promise((res) => { b.hooks.listener({ type: REC, action, ...extra }, { id: 'ext-id', frameId: 0, tab: { id: 3, url: current.url }, url: current.url, ...sender }, (r) => res(plain(r))); });
@@ -69,6 +69,28 @@ describe('starting', () => {
     assert.equal(await t.rec(), null);
     assert.equal(t.b.badge.text, '');
   });
+  it('is on only when the recorder says so, on the first page and on the next one', async () => {
+    const t = boot({ starts: false });
+    assert.match((await t.ui('rec_start', { tabId: 3 })).error, /did not start/);
+    assert.equal(await t.rec(), null);
+    assert.equal(t.b.badge.text, '');
+    const u = boot();
+    await u.ui('rec_start', { tabId: 3 });
+    await u.from('step', click('#next'));
+    u.page.starts = false;
+    await u.go('https://shop.test/pay');
+    assert.equal((await u.rec()).state, 'stopped');
+    assert.match((await u.rec()).reason, /could not start/);
+    assert.equal(u.b.badge.text, '');
+  });
+  it('text that could not become a step when the recording stopped is counted', async () => {
+    const t = boot({ last: { skipped: true } });
+    await t.ui('rec_start', { tabId: 3 }); await t.ui('rec_stop');
+    assert.equal((await t.rec()).skipped, 1);
+    const u = boot();
+    await u.ui('rec_start', { tabId: 3 }); await u.from('stop', { skipped: true });
+    assert.equal((await u.rec()).skipped, 1);
+  });
   it('a web page or content script cannot start, stop, read or send a recording', async () => {
     const t = boot();
     for (const action of ['rec_start', 'rec_status', 'rec_stop', 'rec_discard', 'rec_remove', 'rec_send']) {
@@ -94,10 +116,10 @@ describe('reports from the page', () => {
     const t = boot();
     await t.ui('rec_start', { tabId: 3 });
     await t.from('step', { step: { type: 'click', selector: '#a', approved: true, sideEffect: false, value: 'x' } });
-    for (const step of [{ type: 'evaluate', selector: '#a' }, { type: 'open', url: 'https://evil.example' }, { type: 'click' }, { type: 'click', selector: 'x'.repeat(301) }, { type: 'click', selector: '[aria-label="{{p}}"]' }, null]) await t.from('step', { step });
+    for (const step of [{ type: 'evaluate', selector: '#a' }, { type: 'open', url: 'https://evil.example' }, { type: 'click' }, { type: 'click', selector: 'x'.repeat(301) }, { type: 'click', selector: '[aria-label="{{p}}"]' }, { type: 'click', text: 'Pay\u202eon' }, null]) await t.from('step', { step });
     await t.from('step', fill('#b', '{{param}}'));
     assert.deepEqual((await t.steps()).slice(1), [{ type: 'click', selector: '#a' }, { type: 'fill', selector: '#b' }]);
-    assert.equal((await t.rec()).skipped, 6);
+    assert.equal((await t.rec()).skipped, 7);
   });
   it('correcting a field keeps only its final value, also when that one is secret', async () => {
     const t = boot();
@@ -133,7 +155,7 @@ describe('moving between pages', () => {
     await t.ui('rec_start', { tabId: 3 });
     await t.from('step', click('#x'));
     t.b.sessionStore.btaskRecording.lastStepAt -= 60000;
-    await t.go('https://a.test/r?keyword=tea&access_token=abc&code=42#access_token=zzz');
+    await t.go('https://a.test/r?keyword=tea&access_token=abc&code=42&reset_key=1&email=a@b.c&x=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.x#access_token=zzz');
     assert.deepEqual((await t.steps()).at(-1), { type: 'open', url: 'https://a.test/r?keyword=tea' });
   });
   it('going to a site that is not granted ends the recording and keeps the steps', async () => {
