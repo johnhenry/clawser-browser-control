@@ -56,7 +56,7 @@ const el = (...a) => new El(...a);
 async function boot(kids, { recording = true, reply = { recording: true }, globals = {}, documentProps = {} } = {}) {
   const body = el('body', {}, kids);
   const html = el('html', {}, [body]);
-  const page = { active: null, top: null, host: () => html.all().find((c) => c.shadow) };
+  const page = { active: null, full: null, top: null, host: () => html.all().find((c) => c.shadow) };
   const sent = []; const win = {}; let onMessage = null; const intervals = []; const timers = new Map();
   const own = (n, k) => Object.getOwnPropertyDescriptor(El.prototype, k).get.call(n);
   const match = (n, sel) => {
@@ -81,6 +81,7 @@ async function boot(kids, { recording = true, reply = { recording: true }, globa
   class Doc {
     get documentElement() { return html; }
     get activeElement() { return page.active; }
+    get fullscreenElement() { return page.full; }
     createElement(t) { return el(t); }
     querySelectorAll(sel) { return query(sel); }
     getElementById(id) { return html.all().find((n) => n.id === id) || null; }
@@ -483,6 +484,18 @@ describe('recorder: the notice stays on top', () => {
     dialog.remove(); p.page.top = null;
     p.intervals[0]();
     assert.equal(p.html.children.some((c) => c.shadow), true, 'back on the page');
+  });
+});
+
+describe('recorder: the notice in full screen', () => {
+  it('goes into the full-screen element, but not into a video', async () => {
+    for (const [tag, inside] of [['div', true], ['video', false]]) {
+      const f = el(tag);
+      const p = await boot([f]);
+      p.page.full = f; p.page.top = () => (p.host().parentElement === f ? p.host() : f);
+      p.win.fullscreenchange({});
+      assert.equal(p.host().parentElement === f, inside, tag);
+    }
   });
 });
 

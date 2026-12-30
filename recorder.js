@@ -419,8 +419,8 @@
   const PLACE_EVENTS = ['toggle', 'close', 'fullscreenchange'];
 
   // The notice is a popover, so it is in the browser's top layer, above everything the page draws. A dialog or full screen that
-  // opens later goes above it, and a modal dialog also switches off everything outside itself, so then the notice is raised again
-  // and, if that is not enough, put inside that dialog.
+  // opens later goes above it, and both also switch off everything outside themselves, so then the notice is raised again and, if
+  // that is not enough, put inside that dialog or full-screen element. A video or frame in full screen has no inside.
 
   const elementAt = (x, y) => {
     let n = method(Document, 'elementFromPoint')(document, x, y);
@@ -461,8 +461,9 @@
     if (visible()) return;
     const at = middle() || [window.innerWidth / 2, window.innerHeight / 2];
     const under = elementAt(at[0], at[1]);
-    const dialog = under !== host ? modalOver(under) : null;
-    if (dialog && dialog !== parentOf(host) && putIn(dialog)) return;
+    for (const over of [under !== host && modalOver(under), getter(Document, 'fullscreenElement')(document)]) {
+      if (over && over !== parentOf(host) && !/^(VIDEO|I?FRAME|IMG|CANVAS|OBJECT|EMBED)$/.test(tagOf(over)) && putIn(over)) return;
+    }
     if (parentOf(host) !== pageRoot()) putIn(pageRoot());
   }
 
