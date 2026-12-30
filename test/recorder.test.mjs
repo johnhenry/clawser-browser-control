@@ -19,7 +19,7 @@ class El {
   }
   get attrs() { return this.#attrs; }
   get nodeType() { return this.#tag === '#TEXT' ? 3 : 1; }
-  #sibling(d) { const k = this.#parent?.children || []; return k[k.indexOf(this) + d] || null; }
+  #sibling(d) { const k = this.#parent ? this.#parent.#kids : []; return k[k.indexOf(this) + d] || null; }
   get previousSibling() { return this.#sibling(-1); }
   get nextSibling() { return this.#sibling(1); }
   get tagName() { return this.#tag; }

@@ -452,7 +452,7 @@
     return numbers.length === 1 && /^\p{Nd}$/u.test(numbers[0]) ? numbers[0] : null;
   }
   const KEY_IMAGE = /(?:^|[^\d])\d(?:@\dx)?\.(?:png|svg|gif|jpe?g|webp|avif)(?:$|[?#])/i;
-  const KEY_NAME = /(?:^|[^a-z])(?:digit|key|keypad|pin|pinpad|num|numpad|number|btn|button|k|n|d)[-_ ]?\d$|^\d$|(?:^|[^a-z])(?:key|letter|char)[-_ ][a-z]$|^[a-z]$/i;
+  const KEY_NAME = /(?:^|[^a-z])(?:digit|key|keypad|pin|pinpad|num|numpad|number|btn|button|k|n|d)[-_ ]?\d$|^\d$|(?:^|[^a-z])(?:key|letter|char)[-_ ][a-z]$/i;
   const flat = (t) => readable(t).replace(/\s+/g, ' ').trim();
   const isButton = (el) => tagOf(el) === 'INPUT' && /^(button|submit|reset|image)$/.test(typeOf(el));
   const PAD_CONTROLS = 'button, input[type="button" i], input[type="submit" i], input[type="image" i], [role="button"], a, li, td, img';
