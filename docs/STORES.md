@@ -32,14 +32,14 @@ Users updating from 0.5.0 keep their granted sites but must approve each in the 
 Extension id `dljchbfodafekojicopaboiegophjcbc`. Dashboard: <https://chrome.google.com/webstore/devconsole>.
 
 1. Open the item, then **Store listing**. Replace the **Detailed description** with "Detailed description (Chrome Web Store, Edge Add-ons)" from the copy file. Check **Category** and **Language**.
-2. **Graphic assets**: icon `store/icon-128.png`, screenshots `store/screenshot-1280x800.png` and `-640x400.png`, small tile `promo-tile-440x280.png`, marquee `promo-marquee-1400x560.png`. The current screenshots show the old blanket model and a broken logo: **replace them** (see "Screenshots" below) before submitting 0.6.0.
+2. **Graphic assets**: icon `store/icon-128.png`, screenshots `store/screenshot-1280x800.png` and `-640x400.png`, small tile `promo-tile-440x280.png`, marquee `promo-marquee-1400x560.png`. The current screenshots show the old blanket model and a broken logo: **replace them** (see "Screenshots" below) before submitting.
 3. **Privacy** tab:
    - **Single purpose**: paste "Single purpose description" (CHROME AND EDGE section).
    - **Permission justification**: one box per permission (`tabs`, `activeTab`, `scripting`, `userScripts`, `webRequest`, `cookies`, `storage`, `alarms`, `offscreen`, `sidePanel`, `contextMenus`, and the optional `debugger`), and **Host permission justification** for the five built-in Clawser origins and the optional `<all_urls>`: paste each block from the copy file. Delete a box for a permission the manifest no longer has.
    - **Remote code**: **No, I am not using remote code** (every script is packaged).
    - **Data usage**: tick none of the data types (nothing is sent to a server) and certify the three statements.
    - **Privacy policy URL**: `https://github.com/johnhenry/clawser-browser-control/blob/main/store/privacy-policy.md`.
-4. Save the draft. Then push the tag (`git tag v0.6.0 && git push origin v0.6.0`): the workflow uploads and submits the package. Review typically takes days; an optional host permission does not add the in-depth review notice a required `<all_urls>` can.
+4. Save the draft. Then push the tag (`git tag v0.7.0 && git push origin v0.7.0`): the workflow uploads and submits the package. Review typically takes days; an optional host permission does not add the in-depth review notice a required `<all_urls>` can.
 5. Optional: if the listing was created before `CWS_PUBLISHER_ID` (repository variable) and `CWS_CLIENT_ID`, `CWS_CLIENT_SECRET`, `CWS_REFRESH_TOKEN` (repository secrets) were set, they must still be valid; the upload step fails loudly if not.
 
 ## 2. Microsoft Edge Add-ons

@@ -1,6 +1,7 @@
 manifest.json
 background.js
 content.js
+recorder.js
 gifenc.js
 offscreen.html
 offscreen.js

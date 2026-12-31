@@ -68,6 +68,8 @@ function shallowMergeOneLevel(base, override) {
  *   since most tests shouldn't make real network calls.
  * @param {Map} [opts.idbStore] - an existing extension IndexedDB store, to simulate a service-worker restart
  * @param {object} [opts.storage] - initial chrome.storage.local contents (pass a previous instance's localStore for a restart)
+ * @param {object} [opts.sessionStore] - chrome.storage.session of a previous instance, for a service-worker restart
+ * @param {object} [opts.badge] - toolbar badge of a previous instance, for a service-worker restart
  * @param {Function} [opts.setTimeoutImpl] - replaces the sandbox's setTimeout (e.g. to shrink retry delays)
  * @returns {{send: Function, notify: Function, fireAlarm: Function, chrome: object, sandbox: object}}
  */
@@ -111,7 +113,7 @@ export function makeFakeIndexedDB(store = new Map()) {
 }
 
 export function loadBackground(chromeOverrides = {}, opts = {}) {
-  const hooks = { listener: null, alarmListener: null, installedListener: null, startupListener: null, menuListener: null, tabUpdatedListeners: new Set(), webRequestCompleted: [] };
+  const hooks = { listener: null, alarmListeners: [], installedListener: null, startupListener: null, menuListener: null, tabUpdatedListeners: new Set(), webRequestCompleted: [] };
   const menusCreated = []; // chrome.contextMenus.create() props, in order
   const registered = []; // chrome.scripting.registerContentScripts() entries currently registered
   const localStore = { ...(opts.storage || {}) }; // chrome.storage.local backing object
@@ -124,8 +126,8 @@ export function loadBackground(chromeOverrides = {}, opts = {}) {
   // The browser's own host permissions (wave R-3): by default every origin is held, so the older suites stay about what they test. Pass
   // { hostPermissions: false } for none, or an array of origins ("https://a.test") to hold only those. The set is returned as `hostPerms`.
   const hostPerms = { all: opts.hostPermissions === undefined, set: new Set((Array.isArray(opts.hostPermissions) ? opts.hostPermissions : []).map((o) => (o === '<all_urls>' ? o : `${new URL(o).protocol}//${new URL(o).hostname}/*`))), removed: [], requested: [] };
-  const sessionStore = {}; // chrome.storage.session backing object
-  const badge = { text: '', title: '' }; // chrome.action state
+  const sessionStore = opts.sessionStore || {}; // chrome.storage.session backing object (outlives the worker, like the badge)
+  const badge = opts.badge || { text: '', title: '' }; // chrome.action state
   const panelBehavior = []; // chrome.sidePanel.setPanelBehavior() args
 
   const defaultChrome = {
@@ -141,7 +143,7 @@ export function loadBackground(chromeOverrides = {}, opts = {}) {
     },
     alarms: {
       create: () => {},
-      onAlarm: { addListener: (fn) => { hooks.alarmListener = fn; } },
+      onAlarm: { addListener: (fn) => { hooks.alarmListeners.push(fn); } },
     },
     tabs: {
       query: async () => [{ id: 1, url: 'https://example.com', active: true }],
@@ -230,6 +232,7 @@ export function loadBackground(chromeOverrides = {}, opts = {}) {
     console,
     indexedDB: fakeIndexedDB,
     URL,
+    URLSearchParams,
     fetch: fetchImpl,
     setTimeout: opts.setTimeoutImpl || setTimeout,
     clearTimeout,
@@ -296,7 +299,7 @@ export function loadBackground(chromeOverrides = {}, opts = {}) {
 
   /** Fire the scheduler alarm as chrome.alarms would. */
   function fireAlarm() {
-    return hooks.alarmListener({ name: 'clawser-scheduler' });
+    return Promise.all(hooks.alarmListeners.map((fn) => fn({ name: 'clawser-scheduler' })));
   }
 
   /** Simulate a message from an extension page (side panel / options). */
