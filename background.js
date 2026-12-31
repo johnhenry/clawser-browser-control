@@ -4133,7 +4133,8 @@ const REC_NAV_AFTER_STEP_MS = 5000;
 const REC_REPLACED = 'REPLACE-ME';
 /** Path parts that are often followed by a one-time or personal code. */
 const REC_BEFORE_CODE = /(^|[-_.])(reset|invite|invitation|token|verify|verification|confirm|confirmation|activate|activation|magic|link|unsubscribe|share|join|session|auth|oauth|otp|code|key|s)$/i;
-const REC_MAX_SECRETS = 50;
+const REC_MAX_SECRETS = 1000;
+const REC_MAX_PARTS = 500;
 /** Characters that are invisible or change the direction of text: they would make a label read as another one. */
 const REC_UNREADABLE = /[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/;
 
@@ -4179,12 +4180,13 @@ function codeWord(w) {
   return w.length >= 16 && count(/[a-z](?=[A-Z])|[A-Z](?=[a-z])/g) >= 6;
 }
 
-/** An address as a step may hold it: http(s), origin and path. Path parts that look like a code, and every query value, are replaced. */
-function recordableUrl(value) {
+/** An address as a step may hold it: http(s), origin and path. Path parts that look like a code, and every query value, are replaced.
+ * `known`: once something was typed that is not noted, only these path parts and parameter names are kept: a page can put typed text in an address. */
+function recordableUrl(value, known = null) {
   const href = safeHttpUrl(value);
   if (!href) return null;
   const u = new URL(href);
-  const isCode = (t) => t.length > 100 || /@/.test(t) || (t.match(/[\p{L}\p{N}]+/gu) || []).some(codeWord);
+  const isCode = (t) => (known && !known.has(t)) || t.length > 100 || /@/.test(t) || (t.match(/[\p{L}\p{N}]+/gu) || []).some(codeWord);
   const parts = u.pathname.split('/').map((raw) => { let t; try { t = decodeURIComponent(raw); } catch { t = null; } return { raw, t }; });
   const path = parts.map(({ raw, t }, i) => {
     if (raw === '') return raw;
@@ -4194,6 +4196,19 @@ function recordableUrl(value) {
   }).join('/');
   const query = [...u.searchParams].slice(0, 20).map(([k, v]) => (k.length > 40 || isCode(k) ? REC_REPLACED : encodeURIComponent(k)) + (v === '' ? '' : `=${REC_REPLACED}`));
   return u.origin + path + (query.length ? `?${query.join('&')}` : '');
+}
+
+/** The path parts and parameter names of an address. */
+function addressParts(value) {
+  let u; try { u = new URL(value); } catch { return []; }
+  return [...u.pathname.split('/').map((p) => { try { return decodeURIComponent(p); } catch { return ''; } }), ...u.searchParams.keys()].filter((p) => p && p.length <= 100);
+}
+
+/** An address of the recorded tab as this recording may hold it now. */
+function addressFor(rec, value) {
+  if (rec.strict) return recordableUrl(value, new Set(rec.parts));
+  rec.parts = [...new Set([...(rec.parts || []), ...addressParts(value)])].slice(0, REC_MAX_PARTS);
+  return recordableUrl(value);
 }
 
 /** Does `text` contain something typed in a password box earlier in this recording? Only salted hashes of those are kept. */
@@ -4214,7 +4229,9 @@ async function hasRecordedSecret(rec, text) {
 
 function addRecordedSecret(rec, { length, hash }) {
   if (!Number.isInteger(length) || length < 1 || length > 200 || !/^[0-9a-f]{64}$/.test(hash)) return;
-  rec.secrets = [...(rec.secrets || []).filter((s) => s.hash !== hash), { length, hash }].slice(-REC_MAX_SECRETS);
+  if ((rec.secrets || []).some((s) => s.hash === hash)) return;
+  if (rec.secrets?.length >= REC_MAX_SECRETS) { rec.tooMany = true; return; } // no value can be compared with all of them any more: none is kept
+  rec.secrets = [...(rec.secrets || []), { length, hash }];
 }
 
 /** Everything a page-side script reports is rebuilt here, field by field. Returns null for anything unusable. */
@@ -4238,7 +4255,9 @@ function pushStep(rec, step) {
 
 /** Add one reported step to `rec` (changed in place). */
 async function addRecordedStep(rec, raw, now) {
-  const step = cleanRecordedStep(raw, rec.values === true);
+  if (rec.values !== true && raw && raw.type !== 'click') rec.strict = true;
+  if (rec.strict && raw?.type === 'click') raw = { ...raw, text: undefined }; // the text of a link can repeat what was typed
+  const step = cleanRecordedStep(raw, rec.values === true && !rec.tooMany);
   if (step && 'value' in step && await hasRecordedSecret(rec, step.value)) delete step.value;
   if (!step || await hasRecordedSecret(rec, step.selector ?? step.text)) { rec.skipped += 1; return; }
   if (rec.navigated) {
@@ -4262,6 +4281,7 @@ function endRecording(rec, reason) {
   rec.state = 'stopped';
   delete rec.salt;
   delete rec.secrets;
+  delete rec.parts;
   rec.reason = reason;
 }
 
@@ -4293,7 +4313,7 @@ async function startRecording(tabId) {
     if (refusal) return { ok: false, error: refusal };
     const now = Date.now();
     const url = recordableUrl(tab.url);
-    const rec = { state: 'recording', tabId, url, title: clampText(tab.title, BTASK_MAX_TITLE), startedAt: now, lastStepAt: 0, navigated: false, skipped: 0, values: false, salt: crypto.randomUUID(), secrets: [], seq: 0, reason: null, steps: [] };
+    const rec = { state: 'recording', tabId, url, title: clampText(tab.title, BTASK_MAX_TITLE), startedAt: now, lastStepAt: 0, navigated: false, skipped: 0, values: false, salt: crypto.randomUUID(), secrets: [], strict: false, parts: addressParts(tab.url), seq: 0, reason: null, steps: [] };
     pushStep(rec, { type: 'open', url });
     await saveRecording(rec);
     recordAudit({ timestamp: now, action: 'record_workflow', tabId, url: new URL(url).origin, success: true, error: null });
@@ -4376,9 +4396,10 @@ async function handleRecorderMessage(msg, sender) {
   if (await recordingRefusal(sender.url || sender.tab.url)) return no;
   return withRecording(async (rec) => {
     if (!rec || rec.state !== 'recording' || rec.tabId !== sender.tab.id) return no;
-    if (msg.action === 'hello') return { recording: true, values: rec.values === true, salt: rec.salt };
+    if (msg.action === 'hello') return { recording: true, values: rec.values === true, strict: rec.strict === true, salt: rec.salt };
     if (msg.action === 'skipped') rec.skipped += 1;
     else if (msg.action === 'step') await addRecordedStep(rec, msg.step, Date.now());
+    else if (msg.action === 'typed') rec.strict = true;
     else if (msg.action === 'secret') addRecordedSecret(rec, msg);
     else if (msg.action === 'back') recordPageLoad(rec, sender.url || sender.tab.url, Date.now());
     else if (msg.action === 'stop') {
@@ -4396,7 +4417,7 @@ const followsStep = (rec, now) => rec.lastStepAt > 0 && now - rec.lastStepAt <= 
 
 /** The recorded tab shows another page: the result of the last action, or an address the person went to. */
 function recordPageLoad(rec, address, now) {
-  const url = recordableUrl(address);
+  const url = addressFor(rec, address);
   const last = rec.steps[rec.steps.length - 1];
   if (followsStep(rec, now)) rec.navigated = true;
   else if (last?.type === 'open') last.url = url;
@@ -4424,7 +4445,8 @@ async function followRecordedTab(tabId, tab) {
     if (refusal) {
       endRecording(rec, 'The recording stopped because the tab went to a page that cannot be recorded. The steps up to there are kept.');
     } else if (samePage) {
-      if (!followsStep(rec, Date.now())) return false;
+      addressFor(rec, current.url); // remembers its parts
+      if (!followsStep(rec, Date.now())) { await saveRecording(rec); return false; }
       rec.navigated = true;
     } else {
       recordPageLoad(rec, current.url, Date.now());

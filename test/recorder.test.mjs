@@ -3,6 +3,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import vm from 'node:vm';
 
 const SRC = readFileSync(new URL('../recorder.js', import.meta.url), 'utf8');
@@ -41,7 +42,8 @@ class El {
   getRootNode() { return {}; }
   addEventListener(t, fn) { this.listeners[t] = fn; }
   attachShadow() { this.shadow = new El('shadow'); return this.shadow; }
-  getBoundingClientRect() { return { left: 0, top: 0, width: this.notRendered ? 0 : 10, height: 10 }; }
+  getBoundingClientRect() { const [w, h] = this.notRendered ? [0, 0] : this.size || [60, 24]; return { left: 0, top: 0, right: w, bottom: h, width: w, height: h }; }
+  checkVisibility() { return !this.transparent; }
   matches(sel) { return sel === ':popover-open' ? !!this.popoverOpen : false; }
   showPopover() { this.popoverOpen = true; this.shown = (this.shown || 0) + 1; }
   hidePopover() { this.popoverOpen = false; }
@@ -57,16 +59,24 @@ class El {
 const el = (...a) => new El(...a);
 
 /** `values`: the side panel's switch "Also note what I type". On here, so that most tests are about what is left out even then. */
-async function boot(kids, { recording = true, values = true, salt = null, reply = { recording: true }, globals = {}, documentProps = {} } = {}) {
+async function boot(kids, { recording = true, values = true, salt = null, strict = false, watch = false, reply = { recording: true }, globals = {}, documentProps = {} } = {}) {
   const body = el('body', {}, kids);
   const html = el('html', {}, [body]);
   const page = { active: null, full: null, top: null, visibility: 'visible', host: () => html.all().find((c) => c.shadow) };
   const sent = []; const win = {}; let onMessage = null; const intervals = []; const timers = new Map();
+  let clock = 1e6; const moves = []; const sights = [];
+  /** Told by the test: page.moved() and page.sight(true or false). */
+  class Moves { constructor(fn) { this.fn = fn; moves.push(this); } observe() { this.live = true; } disconnect() { this.live = false; } }
+  class Sights extends Moves { constructor(fn) { super(fn); moves.pop(); sights.push(this); } unobserve() {} }
+  page.moved = () => { for (const m of moves) if (m.live) m.fn([]); };
+  page.sight = (isVisible) => { for (const s of sights) if (s.live) s.fn([{ isVisible, intersectionRatio: 1 }]); };
   const own = (n, k) => Object.getOwnPropertyDescriptor(El.prototype, k).get.call(n);
   const match = (n, sel) => {
     let m;
     if ((m = /^#(.+)$/.exec(sel))) return own(n, 'id') === m[1];
     if ((m = /^([a-z]*)\[([a-z-]+)="(.*)"\]$/.exec(sel))) return (!m[1] || own(n, 'tagName').toLowerCase() === m[1]) && El.prototype.getAttribute.call(n, m[2]) === m[3];
+    if ((m = /^([a-z]+)\[type="([a-z]+)"\]\[role="([a-z]+)"\]$/.exec(sel))) return own(n, 'tagName').toLowerCase() === m[1] && n.attrs.type === m[2] && n.attrs.role === m[3];
+    if ((m = /^:nth-child\((\d+)\)$/.exec(sel))) return own(n, 'parentElement') && own(own(n, 'parentElement'), 'children').indexOf(n) + 1 === Number(m[1]);
     if ((m = /^([a-z0-9]+):nth-of-type\((\d+)\)$/.exec(sel))) return own(n, 'tagName').toLowerCase() === m[1] && own(own(n, 'parentElement'), 'children').filter((c) => own(c, 'tagName') === own(n, 'tagName')).indexOf(n) + 1 === Number(m[2]);
     return own(n, 'tagName').toLowerCase() === sel;
   };
@@ -78,7 +88,7 @@ async function boot(kids, { recording = true, values = true, salt = null, reply 
   const listeners = [];
   const relist = () => { for (const t of Object.keys(win)) delete win[t]; for (const [t] of listeners) win[t] = (ev) => { for (const [x, fn] of [...listeners]) if (x === t) fn({ type: t, ...ev }); }; };
   const window = {
-    innerWidth: 100, innerHeight: 100, ...globals,
+    innerWidth: 100, innerHeight: 100, getComputedStyle: (n) => n.css || {}, ...globals,
     addEventListener: (t, fn) => { listeners.push([t, fn]); relist(); },
     removeEventListener: (t, fn) => { const i = listeners.findIndex((l) => l[0] === t && l[1] === fn); if (i >= 0) listeners.splice(i, 1); relist(); },
   };
@@ -93,9 +103,9 @@ async function boot(kids, { recording = true, values = true, salt = null, reply 
     elementFromPoint() { return page.top ? page.top() : page.host(); }
   }
   const started = vm.runInContext(SRC, vm.createContext({
-    window, setInterval: (fn) => { intervals.push(fn); return 1; }, clearInterval() {}, setTimeout: (fn) => { timers.set(timers.size + 1, fn); return timers.size; }, clearTimeout: (id) => { timers.delete(id); }, crypto: globalThis.crypto, TextEncoder,
+    window, MutationObserver: Moves, ...(watch ? { IntersectionObserver: Sights } : {}), Date: { now: () => clock }, setInterval: (fn) => { intervals.push(() => { clock += 1000; fn(); }); return 1; }, clearInterval() {}, setTimeout: (fn) => { timers.set(timers.size + 1, fn); return timers.size; }, clearTimeout: (id) => { timers.delete(id); }, crypto: globalThis.crypto, TextEncoder,
     document: Object.assign(new Doc(), documentProps), Document: Doc, Node: El, Element: El, HTMLElement: El,
-    chrome: { runtime: { id: 'ext', sendMessage: async (m) => { sent.push(m); return m.action === 'hello' && sent.length === 1 ? { recording, values, salt } : reply; }, onMessage: { addListener: (fn) => { onMessage = fn; }, removeListener: () => { onMessage = null; } } } },
+    chrome: { runtime: { id: 'ext', sendMessage: async (m) => { sent.push(m); return m.action === 'hello' && sent.length === 1 ? { recording, values, strict, salt } : reply; }, onMessage: { addListener: (fn) => { onMessage = fn; }, removeListener: () => { onMessage = null; } } } },
   }));
   await tick();
   const fire = (type, target, extra = {}) => win[type]?.({ isTrusted: true, target, composedPath: () => [target], ...extra });
@@ -302,7 +312,7 @@ describe('recorder: secret values never leave the page', () => {
   });
   it('a key of a number pad is one general step', async () => {
     const b = el('button', { id: 'k7' }, [], '7');
-    const p = await boot([b]);
+    const p = await boot([el('div', { class: 'pin-pad' }, [b])]);
     p.fire('click', b);
     assert.deepEqual(p.steps(), [{ type: 'keys' }]);
   });
@@ -363,11 +373,12 @@ describe('recorder: secret values never leave the page', () => {
   });
   it('no kind of number pad or keyboard key is told apart, by a label or a selector', async () => {
     const pad = (n) => el('div', { id: 'pad' }, Array.from({ length: n }, () => el('button', {}, [el('img')])));
+    const named = (k) => el('div', { class: 'keypad' }, [k]).children[0];
     const keys = [
-      el('input', { type: 'button', id: 'k7', value: '7' }), el('button', { id: 'k2' }, [], '2 ABC'), el('button', { id: 'a' }, [el('span', {}, [], '9'), el('span', {}, [], 'wxyz')]),
-      el('button', { id: 'b' }, [el('img', { src: '/img/key-5.png' })]), el('button', { id: 'c' }, [el('img', { alt: '5' })]), el('input', { type: 'image', id: 'd', src: '5.svg' }), el('button', { 'data-testid': 'digit-4' }),
+      named(el('input', { type: 'button', id: 'k7', value: '7' })), el('button', { id: 'k2' }, [], '2 ABC'), el('button', { id: 'a' }, [el('span', {}, [], '9'), el('span', {}, [], 'wxyz')]),
+      el('button', { id: 'b' }, [el('img', { src: '/img/key-5.png' })]), named(el('button', { id: 'c' }, [el('img', { alt: '5' })])), el('input', { type: 'image', id: 'd', src: '5.svg' }), el('button', { 'data-testid': 'digit-4' }),
       ...['Press 5', '5, JKL', 'Number 5 JKL', 'Taste 5', 'Appuyez sur 5', 'Key A', '数字5', 'five'].map((l) => el('button', { id: 'l', 'aria-label': l })),
-      el('button', { id: 'q' }, [], 'q'), el('button', { id: 'r' }, [], 'Я'), el('button', { 'data-key': 'KeyA', name: 'key-a' }),
+      named(el('button', { id: 'q' }, [], 'q')), named(el('button', { id: 'r' }, [], 'Я')), el('button', { 'data-key': 'KeyA', name: 'key-a' }),
       el('button', { id: 'e', 'aria-label': 'Digit 3' }), el('div', { 'data-value': '8' }), pad(12).children[4],
     ];
     for (const k of keys) {
@@ -434,10 +445,12 @@ describe('recorder: password boxes', () => {
     const pw = field({ id: 'pw', type: 'password' });
     const p = await boot([pw], { salt: 'salt' });
     p.typeIn(pw, 'hunter22');
-    for (let i = 0; i < 50 && !p.count('secret'); i++) await new Promise((r) => setTimeout(r, 5));
-    const m = p.sent.find((x) => x.action === 'secret');
-    assert.equal(m.length, 8); assert.match(m.hash, /^[0-9a-f]{64}$/);
+    const hash = (v) => createHash('sha256').update('salt:' + v).digest('hex');
+    assert.deepEqual(plain(p.sent.filter((x) => x.action === 'secret')), [{ type: '__clawser_ext_rec__', action: 'secret', length: 8, hash: hash('hunter22') }]);
     assert.ok(!JSON.stringify(p.sent).includes('hunter22'));
+    for (const v of ['a', 'päss wörd', '密码'.repeat(20), ...[49, 50, 51, 58, 59, 60, 122, 123, 199].map((n) => 'q'.repeat(n))]) {
+      p.typeIn(pw, v); assert.equal(p.sent.filter((x) => x.action === 'secret').at(-1).hash, hash(v), String(v.length));
+    }
   });
   it('a text box that is new after the box went away is taken for it, wherever it is; one that was there before is not', async () => {
     const pw = field({ id: 'pw', type: 'password' }); const user = field({ id: 'user' }); const far = el('div', { id: 'far' });
@@ -450,9 +463,32 @@ describe('recorder: password boxes', () => {
   it('a text box beside a box that the page hid is taken for it', async () => {
     const pw = field({ id: 'a1', type: 'password' }); const twin = field({ id: 'b1' });
     const p = await boot([el('div', {}, [el('div', {}, [pw, twin])])]);
-    pw.notRendered = true;
-    p.typeIn(twin, 'plainly');
-    assert.equal('value' in p.steps()[0], false);
+    for (const hide of ['notRendered', 'transparent']) {
+      pw.notRendered = pw.transparent = false; pw[hide] = true;
+      p.typeIn(twin, 'plainly');
+      assert.equal('value' in p.steps().at(-1), false, hide);
+    }
+  });
+  it('a text box that shows dots is one', async () => {
+    for (const css of [{ webkitTextSecurity: 'disc' }, { fontFamily: '"text-security-disc"' }]) {
+      const f = field(); f.css = css; const note = field({ id: 'note' });
+      const p = await boot([f, note], { salt: 's' });
+      p.typeIn(f, 'plainly'); p.typeIn(note, 'so plainly');
+      assert.deepEqual(p.steps(), [{ type: 'fill', selector: '#x' }, { type: 'fill', selector: '#note' }]);
+      assert.equal(p.count('secret'), 1);
+    }
+  });
+  it('is known to the background also when the page leaves while it is typed', async () => {
+    const pw = field({ type: 'password' }); const p = await boot([pw], { salt: 's' });
+    p.key(pw); pw.value = 'hunter22'; p.fire('input', pw);
+    assert.equal(p.count('secret'), 0);
+    p.win.pagehide({});
+    assert.equal(p.count('secret'), 1); assert.deepEqual(p.steps(), [{ type: 'fill', selector: '#x' }]);
+  });
+  it('an earlier one is not forgotten for a later one', async () => {
+    const pw = field({ id: 'pw', type: 'password' }); const note = field({ id: 'note' }); const p = await boot([pw, note]);
+    for (const v of ['hunter2', 'hunter2b', ...Array.from({ length: 60 }, (_, i) => `other${i}x`)]) p.typeIn(pw, v);
+    p.typeIn(note, 'hunter2'); assert.equal('value' in p.steps().at(-1), false);
   });
 });
 
@@ -619,8 +655,6 @@ describe('recorder: a notice that cannot be seen ends the recording', () => {
     p.page.top = () => p.body;
     p.page.visibility = 'hidden'; for (let i = 0; i < 9; i++) p.intervals[0]();
     p.page.visibility = 'visible'; for (let i = 0; i < 4; i++) p.intervals[0]();
-    p.page.top = null; p.intervals[0]();
-    p.page.top = () => p.body; for (let i = 0; i < 4; i++) p.intervals[0]();
     assert.equal(stops().length, 0);
     p.intervals[0]();
     assert.equal(stops().length, 1); assert.equal(stops()[0].hidden, true);
@@ -658,5 +692,103 @@ describe('recorder: other things that are counted or cleaned', () => {
     const p = await boot([deep]);
     p.fire('click', links[0]);
     assert.deepEqual(p.steps(), [{ type: 'click', text: 'yaP' }]);
+  });
+});
+
+describe('recorder: once something was typed that is not noted', () => {
+  const page = () => { const q = el('input', { id: 'q' }); const b = el('button', { id: 'go', 'aria-label': 'Search' }); return { q, b, list: el('div', {}, [q, b]) }; };
+  it('names that came after it are not used, names from before are', async () => {
+    const { q, b, list } = page(); const p = await boot([list], { values: false });
+    p.typeIn(q, 'divorce lawyer');
+    for (const attrs of [{ 'aria-label': 'Remove divorce lawyer' }, { id: 'tag-divorce-lawyer' }, { 'aria-label': 'Delete Divorce lawy\u2026' }, { 'data-testid': 'del-Divorce%20lawyer' }, { 'aria-label': 'reywal ecrovid' }]) {
+      const chip = el('button', attrs); list.appendChild(chip); p.fire('click', chip); chip.remove();
+      assert.deepEqual(p.steps().at(-1), { type: 'click', selector: 'body > div:nth-of-type(1) > button:nth-of-type(2)' });
+    }
+    p.fire('click', b); assert.equal(p.steps().at(-1).selector, '#go');
+    assert.ok(!/ivorce|ecrovid/.test(JSON.stringify(p.sent)));
+    assert.equal(p.count('typed'), 1);
+  });
+  it('the background hears it with the first key, also when no field is known', async () => {
+    const { q, list } = page(); const p = await boot([list], { values: false });
+    p.fire('keydown', q, { key: 'Tab' }); p.fire('keydown', p.body, { key: ' ' }); assert.equal(p.count('typed'), 0);
+    p.key(p.body); assert.equal(p.count('typed'), 1); assert.equal(p.steps().length, 0);
+  });
+  it('on a later page only tags, known types and roles, and positions are used, and no text', async () => {
+    const own = el('my-divorce-list', {}, [el('a', { href: '#' }, [], 'x'), el('a', { href: '#' }, [], 'y')]);
+    const other = el('button', { id: 'divorce', type: 'button', role: 'tab' }); const odd = el('i', { id: 'lawyer', role: 'lawyer' });
+    const p = await boot([own, other, odd], { values: false, strict: true });
+    for (const n of [other, odd, own.children[1]]) p.fire('click', n);
+    assert.deepEqual(p.steps().map((s) => s.selector), ['body > button:nth-of-type(1)', 'body > i:nth-of-type(1)', 'body > :nth-child(1) > a:nth-of-type(2)']);
+    let deep = el('div', {}, [el('a', { href: '#' }, [], 'divorce'), el('a', { href: '#' }, [], 'lawyer')]); for (let i = 0; i < 40; i++) deep = el('div', {}, [deep]);
+    const d = await boot([deep], { values: false, strict: true }); d.fire('click', d.html.all().find((n) => n.tagName === 'A'));
+    assert.ok(!/divorce|lawyer/.test(JSON.stringify(d.sent)));
+  });
+  it('a box to tick is no typing; an option, a file and a value left out with the switch on are', async () => {
+    const run = async (n, values, act) => { const p = await boot([n], { values }); act(p, n); return p.count('typed'); };
+    const pick = (p, n) => { p.fire('click', n); p.fire('input', n); p.fire('change', n); };
+    assert.equal(await run(el('input', { type: 'checkbox' }), false, pick), 0);
+    assert.equal(await run(el('input', { type: 'file' }), true, pick), 1);
+    assert.equal(await run(el('select'), false, pick), 1);
+    assert.equal(await run(el('input', { id: 'x' }), true, (p, n) => p.typeIn(n, 'tea')), 0);
+    assert.equal(await run(el('input', { id: 'x', name: 'otp' }), true, (p, n) => p.typeIn(n, 'tea')), 1);
+  });
+});
+
+describe('recorder: a page that works against the notice', () => {
+  const stops = (p) => p.sent.filter((m) => m.action === 'stop' && m.hidden === true).length;
+  it('the recording ends after it was taken away five times, however soon it is back', async () => {
+    const p = await boot([]); const h = p.host();
+    for (let i = 0; i < 4; i++) { h.remove(); p.page.moved(); assert.equal(h.parentElement, p.html); }
+    assert.equal(stops(p), 0);
+    p.body.appendChild(h); p.page.moved();
+    assert.equal(stops(p), 1); assert.equal(p.host(), undefined);
+  });
+  it('and when the browser says that it is covered, or when it is made too small', async () => {
+    const p = await boot([], { watch: true });
+    p.page.sight(true); for (let i = 0; i < 20; i++) p.intervals[0]();
+    assert.equal(stops(p), 0);
+    p.page.sight(false); for (let i = 0; i < 5; i++) p.intervals[0]();
+    assert.equal(stops(p), 1);
+    const q = await boot([]); q.host().shadow.children[0].size = [6, 2]; for (let i = 0; i < 6; i++) q.intervals[0]();
+    assert.equal(stops(q), 1);
+  });
+  it('one that is hidden most of the time adds up; one that is covered now and then does not', async () => {
+    for (const [hidden, shown, ends] of [[2, 1, 1], [1, 9, 0]]) {
+      const p = await boot([]);
+      for (let i = 0; i < 12 && !stops(p); i++) { p.page.top = () => p.body; for (let k = 0; k < hidden; k++) p.intervals[0](); p.page.top = null; for (let k = 0; k < shown; k++) p.intervals[0](); }
+      assert.equal(stops(p), ends);
+    }
+  });
+  it('a browser that cannot tell is not taken as covered', async () => {
+    const p = await boot([], { watch: true });
+    p.page.sight(undefined); for (let i = 0; i < 20; i++) p.intervals[0]();
+    assert.equal(stops(p), 0);
+  });
+});
+
+describe('recorder: more names, and buttons that are no keys', () => {
+  it('codes of cards and banks', async () => {
+    for (const attrs of [...['cvn', 'mpin', 'smscode', 'authcode', 'verifycode'].map((name) => ({ name })), ...['Card verification value', 'Card security number', '3 digits on the back of your card'].map((l) => ({ 'aria-label': l }))]) {
+      const f = el('input', { id: 'x', ...attrs }); const p = await boot([f]);
+      p.typeIn(f, '123'); assert.equal('value' in p.steps()[0], false, JSON.stringify(attrs));
+    }
+  });
+  it('a close button, a bold button and page numbers are clicks', async () => {
+    const pages = el('nav', { class: 'pagination' }, Array.from({ length: 12 }, (_, i) => el('button', {}, [], String(i + 1))));
+    for (const [root, k] of [...['X', 'B', '2'].map((t) => { const b = el('button', { id: 'b' }, [], t); return [b, b]; }), [pages, pages.children[1]]]) {
+      const p = await boot([root]); p.fire('click', k); assert.equal(p.steps()[0].type, 'click', k.textContent);
+    }
+  });
+  it('the digits of a pad without a name are keys, also when shuffled or two on a key', async () => {
+    const pad = (labels) => el('div', {}, labels.map((t) => el('button', {}, [], t)));
+    for (const x of [pad([...'8315079246']), pad(['1 or 7', '3 or 9', '0 or 4', '2 or 5', '6 or 8']), pad([...'123456789', '00', '0']), pad([...'qwertzuiopasdfghjkl'])]) {
+      const p = await boot([x]); p.fire('click', x.children[2]); assert.deepEqual(p.steps(), [{ type: 'keys' }], x.textContent);
+    }
+  });
+  it('the text of a script is no label', async () => {
+    const links = [1, 2].map(() => el('a', { href: '#' }, [el('script', {}, [], 'track("ann")'), el('span', {}, [], 'More')]));
+    let deep = el('div', {}, links); for (let i = 0; i < 14; i++) deep = el('div', {}, [deep]);
+    const p = await boot([deep]); p.fire('click', links[0]);
+    assert.deepEqual(p.steps(), [{ type: 'click', text: 'More' }]);
   });
 });

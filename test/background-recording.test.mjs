@@ -164,17 +164,38 @@ describe('what is typed', () => {
     const { salt } = await t.from('hello');
     const { createHash } = await import('node:crypto');
     const secret = (v) => t.from('secret', { length: v.length, hash: createHash('sha256').update(`${salt}:${v}`).digest('hex') });
-    await secret('hunter22'); await secret('ab'); await t.from('secret', { length: 3, hash: 'no hash' });
+    await secret('hunter22'); await secret('ab'); for (let i = 0; i < 60; i++) await secret(`other-${i}`); await t.from('secret', { length: 3, hash: 'no hash' });
     for (const [v, kept] of [['say HUNTER22 twice', false], ['hunter2', true], ['ab', false], ['about', true]]) {
       await t.from('step', fill(`#${v.length}`, v));
       assert.equal('value' in (await t.steps()).at(-1), kept, v);
     }
     await t.from('step', click('[aria-label="hunter22"]'));
     assert.equal((await t.rec()).skipped, 1);
-    assert.equal(t.b.sessionStore.btaskRecording.secrets.length, 2);
+    assert.equal(t.b.sessionStore.btaskRecording.secrets.length, 62);
     assert.equal((await t.rec()).secrets, undefined);
     await t.ui('rec_stop');
     assert.equal(t.b.sessionStore.btaskRecording.secrets, undefined); assert.equal(t.b.sessionStore.btaskRecording.salt, undefined);
+  });
+  it('once something was typed that is not noted, addresses keep only what they had before, and links no text', async () => {
+    const t = boot(); await t.ui('rec_start', { tabId: 3 });
+    await t.from('step', click('#menu')); await t.go('https://shop.test/search/all?q=1');
+    await t.from('typed');
+    assert.equal((await t.from('hello')).strict, true);
+    await t.from('step', { step: { type: 'click', text: 'divorce lawyer' } });
+    assert.equal((await t.rec()).skipped, 1);
+    t.b.sessionStore.btaskRecording.lastStepAt = 1;
+    await t.go('https://shop.test/search/divorce%20lawyer/cart?q=2&divorce=1');
+    assert.deepEqual((await t.steps()).at(-1), { type: 'open', url: 'https://shop.test/search/REPLACE-ME/cart?q=REPLACE-ME&REPLACE-ME=REPLACE-ME' });
+    await t.ui('rec_values', { on: true });
+    assert.equal((await t.from('hello')).strict, true, 'stays');
+    await t.ui('rec_stop');
+    assert.equal(t.b.sessionStore.btaskRecording.parts, undefined);
+  });
+  it('a field step without the switch says the same as a report of typing', async () => {
+    const t = boot(); await t.ui('rec_start', { tabId: 3 });
+    assert.equal((await t.from('hello')).strict, false);
+    await t.from('step', click('#a')); assert.equal((await t.from('hello')).strict, false);
+    await t.from('step', fill('#q')); assert.equal((await t.from('hello')).strict, true);
   });
   it('keys of an on-screen keypad become one step in a row, whatever else is in the message', async () => {
     const t = await start();

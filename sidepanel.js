@@ -42,7 +42,7 @@
     record: {
       title: 'Record workflow',
       legend: 'Open tabs (choose one)',
-      hint: 'While recording is on, your clicks and the fields you fill in, in this one tab, are noted as steps, and the page shows that it is on. What you type is not noted, unless you turn that on after the start. Parts of addresses that could be private are replaced by REPLACE-ME. Nothing leaves the extension until you check the steps here and send them to clawser.',
+      hint: 'While recording is on, your clicks and the fields you fill in, in this one tab, are noted as steps, and the page shows that it is on. What you type is not noted, unless you turn that on after the start. From your first typed text on, buttons are noted by their place in the page or by a name they had before, and new parts of addresses are replaced by REPLACE-ME, because a page can repeat your text there. Nothing leaves the extension until you check the steps here and send them to clawser.',
       min: 1,
       multiple: false,
       submit: 'Start recording',
