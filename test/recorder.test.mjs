@@ -716,7 +716,7 @@ describe('recorder: once something was typed that is not noted', () => {
     p.key(p.body); assert.equal(p.count('typed'), 1); assert.equal(p.steps().length, 0);
   });
   it('on a later page only tags, known types and roles, and positions are used, and no text', async () => {
-    const own = el('my-divorce-list', {}, [el('a', { href: '#' }, [], 'one'), el('a', { href: '#' }, [], 'two')]);
+    const own = el('my-divorce-list', {}, [el('a', { href: '#' }, [], 'left'), el('a', { href: '#' }, [], 'right')]);
     const other = el('button', { id: 'divorce', type: 'button', role: 'tab' }); const odd = el('i', { id: 'lawyer', role: 'lawyer' });
     const p = await boot([own, other, odd], { values: false, strict: true });
     for (const n of [other, odd, own.children[1]]) p.fire('click', n);
