@@ -163,8 +163,8 @@ describe('recorder: ordinary steps', () => {
     assert.deepEqual(p.steps().map((s) => s.type), ['fill', 'click']);
   });
   it('rich text is noted without its text', async () => {
-    const ed = el('div', { id: 'ed', contenteditable: '' }, [], 'private note');
-    const p = await boot([ed]);
+    const ed = el('div', { id: 'ed', contenteditable: '' });
+    const p = await boot([ed]); ed.textContent = 'private note';
     p.key(ed); p.fire('input', ed); p.fire('focusout', ed);
     assert.deepEqual(p.steps(), [{ type: 'fill', selector: '#ed' }]);
   });
@@ -716,7 +716,7 @@ describe('recorder: once something was typed that is not noted', () => {
     p.key(p.body); assert.equal(p.count('typed'), 1); assert.equal(p.steps().length, 0);
   });
   it('on a later page only tags, known types and roles, and positions are used, and no text', async () => {
-    const own = el('my-divorce-list', {}, [el('a', { href: '#' }, [], 'x'), el('a', { href: '#' }, [], 'y')]);
+    const own = el('my-divorce-list', {}, [el('a', { href: '#' }, [], 'one'), el('a', { href: '#' }, [], 'two')]);
     const other = el('button', { id: 'divorce', type: 'button', role: 'tab' }); const odd = el('i', { id: 'lawyer', role: 'lawyer' });
     const p = await boot([own, other, odd], { values: false, strict: true });
     for (const n of [other, odd, own.children[1]]) p.fire('click', n);
@@ -728,10 +728,10 @@ describe('recorder: once something was typed that is not noted', () => {
   it('names are not used when a field was filled in, or a frame had the focus, before or during the recording', async () => {
     const late = async (kids, setup, act = () => {}) => { const b = el('button', { id: 'blue' }); const p = await boot([b, ...kids], { values: true, before: setup }); act(p); p.fire('click', b); return [p.count('typed'), p.steps().at(-1).selector]; };
     const f = () => { const i = el('input', { id: 'x', value: 'a' }); i.value = 'blue'; return i; };
-    assert.deepEqual(await late([f()]), [1, 'button']);
-    assert.deepEqual(await late([el('div', { contenteditable: '' }, [], 'blue')]), [1, 'button']);
+    assert.deepEqual(await late([f()]), [1, 'body > button:nth-of-type(1)']);
+    assert.deepEqual(await late([el('div', { contenteditable: '' }, [], 'blue')]), [1, 'body > button:nth-of-type(1)']);
     assert.deepEqual(await late([el('input', { value: 'a' })]), [0, '#blue']);
-    const frame = el('iframe'); assert.deepEqual(await late([frame], (page) => { page.active = frame; }), [1, 'button']);
+    const frame = el('iframe'); assert.deepEqual(await late([frame], (page) => { page.active = frame; }), [1, 'body > button:nth-of-type(1)']);
     const b = el('button', { id: 'was' }); const g = el('iframe'); const p = await boot([b, g]);
     p.page.active = g; p.intervals[1](); p.page.active = p.body;
     const now = el('button', { id: 'tag-blue' }); p.body.appendChild(now); p.fire('click', now); p.fire('click', b);
