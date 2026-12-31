@@ -482,7 +482,7 @@ describe('recorder: password boxes', () => {
     const pw = field({ type: 'password' }); const p = await boot([pw], { salt: 's' });
     p.key(pw); pw.value = 'hunter22'; p.fire('input', pw);
     assert.equal(p.count('secret'), 0);
-    p.win.pagehide({});
+    p.win.pagehide({ isTrusted: true });
     assert.equal(p.count('secret'), 1); assert.deepEqual(p.steps(), [{ type: 'fill', selector: '#x' }]);
   });
   it('an earlier one is not forgotten for a later one', async () => {
