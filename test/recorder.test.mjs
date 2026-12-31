@@ -48,6 +48,7 @@ class El {
   showPopover() { this.popoverOpen = true; this.shown = (this.shown || 0) + 1; }
   hidePopover() { this.popoverOpen = false; }
   is(sel) {
+    if (sel === '*') return true;
     const m = /^([a-z]*)(?:\[([a-z-]+)(?:="([^"]*)"(?: i)?)?\])?(:modal)?$/.exec(sel);
     if (!m) throw new Error('selector not supported here: ' + sel);
     return (!m[1] || this.#tag === m[1].toUpperCase()) && (!m[2] || (m[3] === undefined ? m[2] in this.#attrs : String(this.#attrs[m[2]] ?? '').toLowerCase() === m[3])) && (!m[4] || this.modal === true);
@@ -81,7 +82,7 @@ async function boot(kids, { recording = true, values = true, salt = null, strict
     return own(n, 'tagName').toLowerCase() === sel;
   };
   const query = (sel) => {
-    if (sel === 'input[type="password" i]' || sel.includes(', ')) return html.querySelectorAll(sel);
+    if (sel === '*' || sel === 'input[type="password" i]' || sel.includes(', ')) return html.querySelectorAll(sel);
     const parts = sel.split(' > ');
     return html.all().filter((n) => { let x = n; for (let i = parts.length - 1; i >= 0; i--) { if (!x || !match(x, parts[i])) return false; x = own(x, 'parentElement'); } return true; });
   };
