@@ -4422,16 +4422,30 @@ function recordPageLoad(rec, address, now) {
   if (followsStep(rec, now)) rec.navigated = true;
   else if (last?.type === 'open') last.url = url;
   else if (rec.steps.length < REC_MAX_STEPS) { rec.navigated = false; pushStep(rec, { type: 'open', url }); }
+  // From here on the person may type before the recorder is in a page. So names in pages, and new parts of addresses, count as if they had.
+  rec.strict = true;
 }
+
+/** The address a page was loaded with: the page can have changed it since. */
+async function loadedUrl(tabId, now) {
+  try {
+    const [r] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: () => performance.getEntriesByType('navigation')[0]?.name });
+    return new URL(r.result).origin === new URL(now).origin ? r.result : null;
+  } catch { return null; }
+}
+const recLoads = new Map(); // tab id -> how often it started to load since it was last complete
 
 // Follow the recorded tab through page loads: the recorder is gone from the new page, so it is added again there if that site
 // may be recorded, and the recording ends if not.
 chrome.tabs.onUpdated?.addListener((tabId, changeInfo, tab) => {
+  if (changeInfo?.status === 'loading') recLoads.set(tabId, (recLoads.get(tabId) || 0) + 1);
   if (changeInfo?.status !== 'complete') return;
-  followRecordedTab(tabId, tab).catch((e) => console.warn('[clawser-ext] Recording could not follow the page:', e?.message));
+  const loads = recLoads.get(tabId) || 0;
+  recLoads.delete(tabId);
+  followRecordedTab(tabId, tab, loads).catch((e) => console.warn('[clawser-ext] Recording could not follow the page:', e?.message));
 });
 
-async function followRecordedTab(tabId, tab) {
+async function followRecordedTab(tabId, tab, loads = 1) {
   const known = await getRecording();
   if (!known || known.state !== 'recording' || known.tabId !== tabId) return;
   const current = tab?.url ? tab : await chrome.tabs.get(tabId);
@@ -4440,6 +4454,7 @@ async function followRecordedTab(tabId, tab) {
   // no "open" step; right after an action the next step still waits for its element. A page that comes back from the Back button's
   // cache also still has its recorder, which reports it ('back').
   const samePage = !refusal && (await chrome.tabs.sendMessage(tabId, { type: REC_MARKER, action: 'ping' }, { frameId: 0 }).catch(() => null))?.recording === true;
+  const loaded = refusal || samePage ? null : await loadedUrl(tabId, current.url);
   const go = await withRecording(async (rec) => {
     if (!rec || rec.state !== 'recording' || rec.tabId !== tabId) return false;
     if (refusal) {
@@ -4449,7 +4464,8 @@ async function followRecordedTab(tabId, tab) {
       if (!followsStep(rec, Date.now())) { await saveRecording(rec); return false; }
       rec.navigated = true;
     } else {
-      recordPageLoad(rec, current.url, Date.now());
+      if (!loaded || loads > 1) rec.strict = true; // there was a page in between, without the recorder
+      recordPageLoad(rec, loaded || current.url, Date.now());
     }
     await saveRecording(rec);
     return !refusal && !samePage;
@@ -4468,6 +4484,7 @@ async function followRecordedTab(tabId, tab) {
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  recLoads.delete(tabId);
   withRecording(async (rec) => {
     if (!rec || rec.state !== 'recording' || rec.tabId !== tabId) return;
     endRecording(rec, 'The recording stopped because the tab was closed. The steps up to there are kept.');

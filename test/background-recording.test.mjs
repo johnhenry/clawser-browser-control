@@ -27,7 +27,7 @@ function boot({ url = SHOP, classes = ['read', 'interact'], draftReply = { accep
         return { result: draftReply };
       },
     },
-    scripting: { executeScript: async (o) => { if (inject) throw new Error(inject); if (o.files?.[0] === 'recorder.js') injected.push(plain(o)); return [{ result: page.starts ?? starts }]; } },
+    scripting: { executeScript: async (o) => { if (o.func) return [{ result: page.loaded ?? current.url }]; if (inject) throw new Error(inject); if (o.files?.[0] === 'recorder.js') injected.push(plain(o)); return [{ result: page.starts ?? starts }]; } },
   }, { sessionStore: restartOf?.b.sessionStore, badge: restartOf?.b.badge, storage: storage ?? { siteGrants: { 'https://shop.test': { grantedAt: 1, classes }, 'https://a.test': { grantedAt: 1, classes } } } });
   const ui = async (action, extra) => { const r = await b.sendUi({ action, ...extra }, PANEL); return plain(r.result ?? r); };
   const from = (action, extra = {}, sender = {}) => new Promise((res) => { b.hooks.listener({ type: REC, action, ...extra }, { id: 'ext-id', frameId: 0, tab: { id: 3, url: current.url }, url: current.url, ...sender }, (r) => res(plain(r))); });
@@ -178,7 +178,7 @@ describe('what is typed', () => {
   });
   it('once something was typed that is not noted, addresses keep only what they had before, and links no text', async () => {
     const t = boot(); await t.ui('rec_start', { tabId: 3 });
-    await t.from('step', click('#menu')); await t.go('https://shop.test/search/all?q=1');
+    t.page.alive = true; await t.from('step', click('#menu')); await t.go('https://shop.test/search/all?q=1'); t.page.alive = false;
     await t.from('typed');
     assert.equal((await t.from('hello')).strict, true);
     await t.from('step', { step: { type: 'click', text: 'divorce lawyer' } });
@@ -241,6 +241,21 @@ describe('moving between pages', () => {
     t.b.sessionStore.btaskRecording.lastStepAt -= 60000;
     await t.go('https://a.test/r?keyword=tea&access_token=abc&code=42&reset_key=1&email=a@b.c&x=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.x#access_token=zzz');
     assert.deepEqual((await t.steps()).at(-1), { type: 'open', url: 'https://a.test/r?keyword=REPLACE-ME&access_token=REPLACE-ME&code=REPLACE-ME&reset_key=REPLACE-ME&email=REPLACE-ME&x=REPLACE-ME' });
+  });
+  it('the address is the one the page was loaded with; after a page load new parts of addresses are replaced', async () => {
+    const t = boot(); await t.ui('rec_start', { tabId: 3 });
+    t.page.loaded = 'https://shop.test/orders';
+    await t.go('https://shop.test/search/blue%20horse');
+    assert.deepEqual(await t.steps(), [{ type: 'open', url: 'https://shop.test/orders' }]);
+    assert.equal((await t.from('hello')).strict, true);
+    delete t.page.loaded; await t.go('https://shop.test/orders/blue');
+    assert.deepEqual((await t.steps()).at(-1), { type: 'open', url: 'https://shop.test/orders/REPLACE-ME' });
+  });
+  it('a page left before it was complete counts as one where the person typed', async () => {
+    const t = boot(); await t.ui('rec_start', { tabId: 3 });
+    for (let i = 0; i < 2; i++) t.b.tabUpdated(3, { status: 'loading' }, { id: 3 });
+    await t.go('https://shop.test/search/blue');
+    assert.deepEqual((await t.steps()).at(-1), { type: 'open', url: 'https://shop.test/REPLACE-ME/REPLACE-ME' });
   });
   it('going to a site that is not granted ends the recording and keeps the steps', async () => {
     const t = boot();

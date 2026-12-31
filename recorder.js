@@ -11,8 +11,9 @@
 // - Even then the value of a password, payment, one-time-code or similar field never leaves this script. Recognising such a field
 //   is a best effort, except for password boxes: those are never reported, nor is a later value that contains what was typed in one.
 //   For that comparison this script keeps their text in its own memory until the recording ends or the page is left.
-// - A page can repeat typed text in names (<button aria-label="Remove ...">). So once something was typed that is not noted, a
-//   selector uses only names that were on this page before that, and otherwise tags, known types and roles, and positions.
+// - A page can repeat typed text in names (<button aria-label="Remove ...">). So a selector uses names only on the first page
+//   of a recording, and there only names from before anything was typed that is not noted. Otherwise it is made of tags, known types and
+//   roles, and positions. On a later page the person may have typed before this script was there.
 // - The keys of an on-screen keypad or keyboard are not told apart.
 //
 // The value of this script (executeScript waits for it) is true when the page is being recorded.
@@ -29,7 +30,7 @@
   let on = false;
   let values = false; // the switch in the side panel
   let salt = null; // of this recording, for the hashes the background keeps
-  let strict = false; // something was typed in this recording that is not noted, here or on an earlier page
+  let strict = false; // something was typed in this recording that is not noted, or this is not its first page
 
   // ── Reading the page ─────────────────────────────────────────
   // A form's fields, and named elements of the document, hide the built-in properties of the same name: with
@@ -77,7 +78,7 @@
   /** Words for a password, code, card or identity number in a field's own names and labels. */
   const SECRET_WORDS = anyOf([
     'pass.?(word|code|phrase|wd|nr|no\\b)', '\\b(user|login|my|new|old|confirm)? ?(pass|pw|pwd|psw|pswd|passwd)( ?\\d+)?\\b', '\\b(user|login|my|new|old|sms)? ?pin( ?\\d+)?\\b', 'pin.?(code|number|nr)', 'secret', 'token', 'api.?key', 'private.?key', 'seed.?phrase', 'recovery.?(code|key|phrase)',
-    'card.?(number|num|no\\b)', '\\bcc.?(num|number|exp|csc|cvc|cvv)', 'cvc', 'cvv', '\\bcvn', '\\bmpin', '(sms|auth|verify|verif|login|signin|confirm) ?code', 'card (verification|security|validation)', 'verification (value|number)', '\\bdigits? (on|from|at) the (back|front)', '\\bcsc\\b', 'security.?(code|answer)', 'expir(y|ation|e)', '\\bexp\\b', '\\bexp ?(month|year|date|mm|yy)',
+    'card.?(number|num|no\\b)', '\\bcc.?(num|number|exp|csc|cvc|cvv)', 'cvc', 'cvv', '\\bcvn', '\\bcid\\b', '\\bsms\\b', 'authenticator', '\\bmpin', '(sms|auth|verify|verif|login|signin|confirm) ?code', 'card (verification|security|validation)', 'verification (value|number)', '\\bdigits? (on|from|at) the (back|front)', '\\bcsc\\b', 'security.?(code|answer)', 'expir(y|ation|e)', '\\bexp\\b', '\\bexp ?(month|year|date|mm|yy)',
     'one.?time', '\\b[th]?otp', 'otp\\b', '\\bmtan', '2fa', 'mfa', 'verification.?code',
     '\\bssn\\b', 'social.?security', 'national.?id', 'tax.?id', 'passport', "driver.?s?.?licen[cs]e", '\\biban\\b', 'account.?(number|num|no\\b)', 'routing.?number', 'sort.?code',
     // Passwords
@@ -173,7 +174,9 @@
   /** Can the person see it? Not when it has no size, is transparent, or lies outside the page. */
   function isShown(el) {
     const r = method(Element, 'getBoundingClientRect')(el);
-    if (!(r.width > 2) || !(r.height > 2) || r.right + (window.scrollX || 0) <= 0 || r.bottom + (window.scrollY || 0) <= 0) return false;
+    if (!(r.width > 2) || !(r.height > 2) || r.right + (window.scrollX || 0) <= 0 || r.bottom + (window.scrollY || 0) <= 0 || r.left >= window.innerWidth) return false;
+    const s = styleOf(el);
+    if (/^(inset\(([5-9]\d|100)|circle\(0|polygon\(0(px|%)? 0(px|%)?, 0(px|%)? 0)/.test(String(s.clipPath || '')) || /^rect\((0px,? 0px|1px,? 1px)/.test(String(s.clip || ''))) return false;
     const check = Element.prototype.checkVisibility;
     return typeof check !== 'function' || check.call(el, { opacityProperty: true, visibilityProperty: true });
   }
@@ -312,7 +315,8 @@
   const NAMES = ['id', 'data-testid', 'aria-label'];
   const namesBefore = new Set();
   function rememberNames() {
-    if (strict) return;
+    watchFrames();
+    if (strict || dirty) return; // the text being typed is reported first
     for (const n of allInPage('[id], [data-testid], [aria-label]')) for (const name of NAMES) { const v = attrOf(n, name); if (v && v.length <= 100) namesBefore.add(v); }
   }
   /** Something is typed, or may have been: said before the page can do anything with it. With the switch on only when it is left out. */
@@ -320,6 +324,39 @@
     if (strict || (values && !leftOut)) return;
     strict = true;
     tell('typed');
+  }
+  // What is typed in a frame is not seen here, only that a frame has the focus.
+  const shadowOf = (el) => { try { return chrome.dom.openOrClosedShadowRoot(el); } catch (e) { try { return getter(Element, 'shadowRoot')(el); } catch (x) { return null; } } };
+  function inFrame() {
+    let el = getter(Document, 'activeElement')(document);
+    for (let i = 0; el && i < 20; i++) {
+      if (/^(I?FRAME|FENCEDFRAME|OBJECT|EMBED)$/.test(tagOf(el))) return true;
+      const root = shadowOf(el);
+      el = root && root.activeElement;
+    }
+    return false;
+  }
+  function watchFrames() { if (on && !strict && inFrame()) typing(true); }
+  /** Was something typed or chosen on this page before the recording? Also when there is too much on the page to tell. */
+  function filledBefore() {
+    let left = 20000;
+    const look = (all) => {
+      for (const n of all) {
+        if (--left < 0) return true;
+        const tag = tagOf(n);
+        if (isTextField(n) && String(n.value == null ? '' : n.value) !== (tag === 'TEXTAREA' ? rawText(n) : attrOf(n, 'value'))) return true;
+        if (tag === 'INPUT' && typeOf(n) === 'file' && n.files && n.files.length) return true;
+        if (tag === 'SELECT') {
+          const options = Array.from(n.options || []);
+          if (options.some((o) => o.defaultSelected) ? options.some((o) => o.selected !== o.defaultSelected) : options.some((o, i) => o.selected && (i > 0 || n.multiple))) return true;
+        }
+        if (isEditable(n) && rawText(n).trim()) return true;
+        const root = shadowOf(n);
+        if (root && look(root.querySelectorAll('*'))) return true;
+      }
+      return false;
+    };
+    return look(allInPage('*'));
   }
   const mayShow = (name) => !strict || namesBefore.has(name);
   const unstableId = (id) => !id || id.length > 64 || /\d{4,}/.test(id) || id.indexOf(':') !== -1 || /^[a-f0-9-]{20,}$/i.test(id);
@@ -420,7 +457,7 @@
     fieldSelectors.set(el, selector);
     const step = { type: tagOf(el) === 'SELECT' ? 'select' : 'fill', selector };
     if (isEditable(el) && !isTextField(el) && tagOf(el) !== 'SELECT') { rememberTyped(rawText(el)); typing(true); return step; } // rich text: never with its text
-    if (isPasswordField(el)) { noteSecret(el, true); return step; }
+    if (isPasswordField(el)) { noteSecret(el, true); typing(true); return step; }
     const value = String(el.value == null ? '' : el.value);
     if (values && !typedWhileOff.has(el) && !isSensitiveField(el) && value.length <= MAX_VALUE && !containsCard(value) && !hasSecret(value)) step.value = value;
     else if (value) {
@@ -460,7 +497,7 @@
     if (!real(ev)) return;
     const field = fieldOf(ev.target);
     if (ev.type === 'keydown' && ((ev.ctrlKey && !ev.altKey) || ev.metaKey || !(ev.key.length === 1 || /^(Backspace|Delete|Process|Unidentified|Dead)$/.test(ev.key)))) return;
-    if (field || inShadow(ev) || ev.key !== ' ') typing(); // a page can also take keys without a field
+    if (field || inShadow(ev) || ev.key !== ' ') typing(!!field && (!isTextField(field) || isSensitiveField(field))); // a page can also take keys without a field
     if (field) written.add(field);
   }
   function countOnce(field) {
@@ -495,6 +532,7 @@
     }
     const field = fieldOf(el);
     if (field && isTextField(field) && isPasswordField(field)) noteSecret(field);
+    if (field && !strict && (!isTextField(field) || isSensitiveField(field))) typing(true); // now: the page can change its address with each key
     if (!field || !byPerson(ev, field)) return;
     if (!values) typedWhileOff.add(field); else if (field.value === '') typedWhileOff.delete(field);
     if (el === entered) entered = null;
@@ -542,6 +580,7 @@
   /** Tabbing or clicking into a frame: what is done in there is not seen, so that is counted once per visit. */
   function onBlur(ev) {
     if (!on || ev.isTrusted !== true || ev.target !== window) return;
+    watchFrames();
     setTimeout(() => {
       const el = on ? getter(Document, 'activeElement')(document) : null;
       if (el && /^I?FRAME$/.test(tagOf(el))) { typing(true); skipped(); }
@@ -568,19 +607,40 @@
     const numbers = wordsOf(t).filter((w) => /\p{Nd}/u.test(w));
     return numbers.every((w) => /^\p{Nd}$/u.test(w)) ? numbers : [];
   }
-  /** Just "5" or "X": a key only among others like it, or where the page calls it one. Otherwise it is a close button or a page number. */
+  /** One digit or letter and nothing else: a key, unless it is clearly something else. */
   const isBare = (t) => wordsOf(t).length === 1 && /^(\p{Nd}|\p{L})$/u.test(wordsOf(t)[0]);
   const PAD_NAME = /(key|num|pin|dial|number)[ ]?(pad|board|code)|\b(digit|key|keys|pin|osk)\b/;
   const calledPad = (n) => PAD_NAME.test(plain(['id', 'class', 'name', 'data-testid', 'aria-label'].map((a) => attrOf(n, a)).join(' | ')));
-  /** Nine or more digits together and no larger number (so not a calendar or a list of pages), or fifteen letters. */
-  function isPad(n) {
-    const labels = Array.from(allIn(n, PAD_CONTROLS)).slice(0, 200).flatMap(captions);
-    const letters = new Set(labels.filter((t) => isBare(t) && !/\p{Nd}/u.test(t)).map((t) => t.toLowerCase()));
-    return letters.size >= 15 || (!labels.some((t) => /\p{Nd}{2}/u.test(t) && !/^0+$/.test(t)) && new Set(labels.flatMap(digitsIn)).size >= 9);
+  const isBigNumber = (t) => /^\d{2,}$/.test(plain(t).trim()) && !/^0+$/.test(t);
+  /** What is written on the controls in `n`, and on everything in it that has nothing further inside. Of <body> only what is directly in it. */
+  function labelsIn(n) {
+    const all = tagOf(n) === 'BODY' ? Array.from(childrenOf(n)) : Array.from(allIn(n, '*'));
+    const controls = new Set(tagOf(n) === 'BODY' ? all : Array.from(allIn(n, PAD_CONTROLS)));
+    return all.slice(0, 600).filter((c) => controls.has(c) || !childrenOf(c).length).flatMap(captions);
   }
-  function inPad(el) {
-    for (let n = parentOf(el), i = 0; n && i < 6 && tagOf(n) !== 'BODY'; i++, n = parentOf(n)) if (isPad(n)) return true;
-    return false;
+  const around = (el, max) => { const out = []; for (let n = parentOf(el), i = 0; n && i < max && tagOf(n) !== 'HTML'; i++, n = parentOf(n)) out.push(n); return out; };
+  /** Four digits or five letters of their own near it: a pad or keyboard. */
+  const amongKeys = (el) => around(el, 6).some((n) => {
+    const bare = new Set(labelsIn(n).filter(isBare).map((t) => wordsOf(t)[0]));
+    const digits = Array.from(bare).filter((t) => /\p{Nd}/u.test(t)).length;
+    return digits >= 4 || bare.size - digits >= 5;
+  });
+  /** Nine or more digits together, also two on one key. Not a calendar or a list of pages: those have larger numbers of their own. */
+  const inPad = (el) => around(el, 6).some((n) => {
+    const labels = labelsIn(n);
+    return new Set(labels.flatMap(digitsIn)).size >= 9 && !labels.some(isBigNumber) && labels.filter((t) => /\p{Nd}{2}/u.test(t) && !/^0+$/.test(t)).length < 5;
+  });
+  const PAGER = /\b(pagination|paginator|pager)\b/;
+  /** A page number, a day in a calendar, or a button that says what it is. */
+  function isNoKey(el) {
+    const above = [el].concat(around(el, 6));
+    if (above.some(calledPad)) return false;
+    const digitsOf = (n) => new Set(labelsIn(n).filter(isBare).map((t) => wordsOf(t)[0]).filter((t) => /\p{Nd}/u.test(t)));
+    const pager = above.find((n) => tagOf(n) === 'NAV' || attrOf(n, 'role') === 'navigation' || PAGER.test(plain(attrOf(n, 'class') + ' | ' + attrOf(n, 'aria-label'))));
+    if (pager && !digitsOf(pager).has('0') && closest(el, 'a, button') && !inPad(el)) return true;
+    if (above.some((n) => tagOf(n) !== 'BODY' && Array.from(digitsOf(n)).sort().join('') === '123456789' && new Set(labelsIn(n).filter(isBigNumber)).size >= 15)) return true;
+    const said = captions(el);
+    return (said.some((t) => /^(x|bold|italic|underline|close|dismiss|(go to )?page \d+)$/i.test(t)) || above.some((n) => attrOf(n, 'role') === 'toolbar')) && !amongKeys(el);
   }
   const KEY_IMAGE = /(?:^|[^\d])\d(?:@\dx)?\.(?:png|svg|gif|jpe?g|webp|avif)(?:$|[?#])/i;
   const KEY_NAME = /(?:^|[^a-z])(?:digit|key|keypad|pin|pinpad|num|numpad|number|btn|button|k|n|d)[-_ ]?\d$|^\d$|(?:^|[^a-z])(?:key|letter|char)[-_ ][a-z]$/i;
@@ -599,7 +659,8 @@
   function isDigitKey(el) {
     const said = captions(el);
     if (said.some((t) => isKeyLabel(t) && !isBare(t))) return true;
-    if (said.some(isBare)) { for (let n = el, i = 0; n && i < 5 && !/^(BODY|HTML)$/.test(tagOf(n)); i++, n = parentOf(n)) if (calledPad(n)) return true; }
+    const own = flat(isButton(el) ? String(el.value || '') : textOf(el).slice(0, 300));
+    if ((own ? [own, ...['aria-label', 'title', 'alt'].map((n) => attrOf(el, n))] : said).some(isBare)) return !isNoKey(el);
     if (said.length) return false;
     // Nothing readable on it: a picture. Its file name or its own names can tell.
     if ([el].concat(Array.from(allIn(el, 'img, input, use')).slice(0, 3)).some((x) => ['src', 'href', 'xlink:href'].some((n) => KEY_IMAGE.test(attrOf(x, n))))) return true;
@@ -610,7 +671,7 @@
       if (isDigitKey(n)) return true;
     }
     const said = captions(el);
-    if (said.some((t) => isBare(t) || digitsIn(t).length) && inPad(el)) return true;
+    if (said.some((t) => digitsIn(t).length) && inPad(el)) return true;
     if (said.length) return false;
     // One of ten or more pictures without a name: a pad drawn as images.
     for (let n = parentOf(el), i = 0; n && i < 4 && tagOf(n) !== 'BODY'; i++, n = parentOf(n)) {
@@ -624,19 +685,21 @@
 
   function onClick(ev) {
     if (!real(ev)) return;
-    rememberNames();
     rememberPasswords(); // before the page's own handler can replace one
     clearTimeout(enterTimer); // the click an Enter led to
     enterTimer = null;
+    if (dirty && fieldOf(ev.target) !== dirty) report(dirty); // typed text comes before the click that uses it
+    rememberNames();
     if (inShadow(ev)) { skipped(); return; }
     const el = closest(ev.target, CLICKABLE) || ev.target;
     if (isTextField(el) || tagOf(el) === 'SELECT' || tagOf(el) === 'OPTION' || isEditable(el)) return; // only moves the focus
     if (tagOf(el) === 'INPUT' && typeOf(el) === 'file') { typing(true); skipped(); return; } // a page shows the name of the file
     if (tagOf(el) === 'INPUT' && (typeOf(el) === 'color' || typeOf(el) === 'range')) return;
     if (tagOf(el) === 'LABEL' && el.control) return; // the browser clicks the labelled control next
-    const key = isPinKey(el) || (el !== ev.target && isPinKey(ev.target));
+    // A number in a longer button, such as "Cart 2", is no key.
+    const whole = () => /^(A|BUTTON|SUMMARY)$/.test(tagOf(el)) && captions(el).length > 0 && !inPad(ev.target);
+    const key = isPinKey(el) || (el !== ev.target && isPinKey(ev.target) && !whole());
     const label = flat(textOf(el));
-    if (dirty) report(dirty); // typed text comes before the click that uses it
     if (key) { typing(true); tell('step', { step: { type: 'keys' } }); return; } // several in a row become one step
     const selector = selectorFor(el);
     if (selector) { tell('step', { step: { type: 'click', selector } }); return; }
@@ -645,7 +708,7 @@
   }
 
   /** A page brought back by the Back button resumes with this script still in it: report it, which also asks whether the recording is still on. */
-  function onPageShow(ev) { if (on && ev.persisted === true) tell('back'); }
+  function onPageShow(ev) { if (on && ev.persisted === true) { strict = true; tell('back'); } }
 
   /** The page is left, perhaps by itself while something is being typed. */
   function onPageHide(ev) {
@@ -657,6 +720,7 @@
   /** An action that cannot be turned into a step is counted, never lost silently. */
   const counted = (fn) => (ev) => { try { fn(ev); } catch (e) { if (on && ev.isTrusted === true) skipped(); } };
   const LISTENERS = [
+    ['pointerdown', watchFrames], ['focus', watchFrames],
     ['focusin', onFocus], ['keydown', onWrite], ['paste', onWrite], ['drop', onWrite], ['compositionstart', onWrite], ['input', onInput], ['change', onChange], ['focusout', onFocusOut],
     ['keydown', onKeyDown], ['click', onClick], ['blur', onBlur], ['pageshow', onPageShow], ['pagehide', onPageHide],
   ].map(([type, fn]) => [type, counted(fn)]);
@@ -668,6 +732,7 @@
   let box = null; // in the closed shadow root
   let notice = null; // its text
   let guard = null;
+  let frameGuard = null;
   let watcher = null;
   const PLACE_EVENTS = ['toggle', 'close', 'fullscreenchange'];
 
@@ -848,6 +913,7 @@
     homeWatch = null;
     seenWatch = null;
     clearInterval(guard);
+    clearInterval(frameGuard);
     clearTimeout(enterTimer);
     try { if (host) method(Element, 'remove')(host); } catch (e) { /* already gone */ }
     host = null;
@@ -884,8 +950,10 @@
     strict = r.strict === true;
     salt = typeof r.salt === 'string' ? r.salt : null;
     for (const [type, fn] of LISTENERS) window.addEventListener(type, fn, true);
+    try { if (inFrame() || filledBefore()) typing(true); } catch (e) { typing(true); }
     try { rememberNames(); rememberPasswords(); } catch (e) { /* each is remembered when it is used */ }
     showIndicator();
+    frameGuard = setInterval(watchFrames, 250); // a frame can also get the focus without any event here
     return true;
   });
 })();

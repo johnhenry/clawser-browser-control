@@ -59,7 +59,7 @@ class El {
 const el = (...a) => new El(...a);
 
 /** `values`: the side panel's switch "Also note what I type". On here, so that most tests are about what is left out even then. */
-async function boot(kids, { recording = true, values = true, salt = null, strict = false, watch = false, reply = { recording: true }, globals = {}, documentProps = {} } = {}) {
+async function boot(kids, { recording = true, values = true, salt = null, strict = false, watch = false, before = () => {}, reply = { recording: true }, globals = {}, documentProps = {} } = {}) {
   const body = el('body', {}, kids);
   const html = el('html', {}, [body]);
   const page = { active: null, full: null, top: null, visibility: 'visible', host: () => html.all().find((c) => c.shadow) };
@@ -102,6 +102,7 @@ async function boot(kids, { recording = true, values = true, salt = null, strict
     getElementById(id) { return html.all().find((n) => n.id === id) || null; }
     elementFromPoint() { return page.top ? page.top() : page.host(); }
   }
+  before(page);
   const started = vm.runInContext(SRC, vm.createContext({
     window, MutationObserver: Moves, ...(watch ? { IntersectionObserver: Sights } : {}), Date: { now: () => clock }, setInterval: (fn) => { intervals.push(() => { clock += 1000; fn(); }); return 1; }, clearInterval() {}, setTimeout: (fn) => { timers.set(timers.size + 1, fn); return timers.size; }, clearTimeout: (id) => { timers.delete(id); }, crypto: globalThis.crypto, TextEncoder,
     document: Object.assign(new Doc(), documentProps), Document: Doc, Node: El, Element: El, HTMLElement: El,
@@ -437,7 +438,7 @@ describe('recorder: password boxes', () => {
     const pw = field({ id: 'pw', type: 'password' }); const note = field({ id: 'note' });
     const chip = el('button', { 'aria-label': 'Remove Hunter22' }, [], 'x y');
     const p = await boot([pw, note, chip]);
-    p.typeIn(pw, 'hunter22'); p.typeIn(note, 'my HUNTER22!'); p.fire('click', chip);
+    p.typeIn(pw, 'hunter22'); assert.equal(p.count('typed'), 1); p.typeIn(note, 'my HUNTER22!'); p.fire('click', chip);
     assert.deepEqual(p.steps(), [{ type: 'fill', selector: '#pw' }, { type: 'fill', selector: '#note' }, { type: 'click', selector: 'body > button:nth-of-type(1)' }]);
     p.typeIn(note, 'something else'); assert.equal(p.steps().at(-1).value, 'something else');
   });
@@ -723,6 +724,28 @@ describe('recorder: once something was typed that is not noted', () => {
     const d = await boot([deep], { values: false, strict: true }); d.fire('click', d.html.all().find((n) => n.tagName === 'A'));
     assert.ok(!/divorce|lawyer/.test(JSON.stringify(d.sent)));
   });
+  it('names are not used when a field was filled in, or a frame had the focus, before or during the recording', async () => {
+    const late = async (kids, setup, act = () => {}) => { const b = el('button', { id: 'blue' }); const p = await boot([b, ...kids], { values: true, before: setup }); act(p); p.fire('click', b); return [p.count('typed'), p.steps().at(-1).selector]; };
+    const f = () => { const i = el('input', { id: 'x', value: 'a' }); i.value = 'blue'; return i; };
+    assert.deepEqual(await late([f()]), [1, 'button']);
+    assert.deepEqual(await late([el('div', { contenteditable: '' }, [], 'blue')]), [1, 'button']);
+    assert.deepEqual(await late([el('input', { value: 'a' })]), [0, '#blue']);
+    const frame = el('iframe'); assert.deepEqual(await late([frame], (page) => { page.active = frame; }), [1, 'button']);
+    const b = el('button', { id: 'was' }); const g = el('iframe'); const p = await boot([b, g]);
+    p.page.active = g; p.intervals[1](); p.page.active = p.body;
+    const now = el('button', { id: 'tag-blue' }); p.body.appendChild(now); p.fire('click', now); p.fire('click', b);
+    assert.deepEqual(p.steps().map((s) => s.selector), ['body > button:nth-of-type(2)', '#was']);
+  });
+  it('text still being typed is reported before the names on the page are read', async () => {
+    const f = el('input', { id: 'x', name: 'otp' }); const p = await boot([f]);
+    p.key(f); f.value = 'blue'; p.fire('input', f); const chip = el('button', { id: 'tag-blue-horse' }); p.body.appendChild(chip);
+    p.fire('click', chip); assert.equal(p.steps().at(-1).selector, 'body > button:nth-of-type(1)');
+  });
+  it('a password counts too, also with the switch on', async () => {
+    const pw = el('input', { id: 'pw', type: 'password' }); const p = await boot([pw]);
+    p.typeIn(pw, 'Blue Horse'); const chip = el('button', { id: 'tag-blue-horse' }); p.body.appendChild(chip); p.fire('click', chip);
+    assert.equal(p.steps().at(-1).selector, 'body > button:nth-of-type(1)');
+  });
   it('a box to tick is no typing; an option, a file and a value left out with the switch on are', async () => {
     const run = async (n, values, act) => { const p = await boot([n], { values }); act(p, n); return p.count('typed'); };
     const pick = (p, n) => { p.fire('click', n); p.fire('input', n); p.fire('change', n); };
@@ -773,16 +796,33 @@ describe('recorder: more names, and buttons that are no keys', () => {
       p.typeIn(f, '123'); assert.equal('value' in p.steps()[0], false, JSON.stringify(attrs));
     }
   });
-  it('a close button, a bold button and page numbers are clicks', async () => {
+  it('a close button, a bold button, page numbers and days are clicks', async () => {
     const pages = el('nav', { class: 'pagination' }, Array.from({ length: 12 }, (_, i) => el('button', {}, [], String(i + 1))));
-    for (const [root, k] of [...['X', 'B', '2'].map((t) => { const b = el('button', { id: 'b' }, [], t); return [b, b]; }), [pages, pages.children[1]]]) {
+    const one = (t, attrs) => { const b = el('button', { id: 'b', ...attrs }, [], t); return [b, b]; };
+    const days = el('div', {}, [0, 1, 2, 3, 4].map((w) => el('div', {}, Array.from({ length: w < 4 ? 7 : 3 }, (_, i) => el('button', {}, [], String(w * 7 + i + 1))))));
+    const cart = el('button', { id: 'cart' }, [el('span', {}, [], 'Cart'), el('span', {}, [], '2')]);
+    for (const [root, k] of [one('X'), one('B', { 'aria-label': 'Bold' }), [pages, pages.children[1]], [days, days.children[0].children[4]], [cart, cart.children[1]]]) {
       const p = await boot([root]); p.fire('click', k); assert.equal(p.steps()[0].type, 'click', k.textContent);
     }
   });
+  const kinds = () => {
+    const of = (tag, extra = []) => el('div', {}, [...[...'8315079246'].map((t) => el(tag, {}, [], t)), ...extra]);
+    const say = (t) => el('p', {}, [], t);
+    const radios = el('div', {}, [...'839416'].map((t) => { const i = el('input', { type: 'radio' }); const l = el('label', {}, [i], t); i.labels = [l]; return l; }));
+    return [of('div'), of('span'), of('pin-key'), of('button', [say('Resend in 30 s')]), of('button', [say('Help 24/7')]), of('li'),
+      el('div', {}, [...'839416'].map((t) => el('button', {}, [], t))), el('table', {}, ['123', '456', '789', '*0#'].map((r) => el('tr', {}, [...r].map((t) => el('td', {}, [], t))))).children[1],
+      { children: radios.children.map((l) => l.children[0]), textContent: 'radio', root: radios }];
+  };
+  it('one key alone, and keys straight in <body>, whatever the button beside them', async () => {
+    const all = [...'83150792'].map((t) => el('button', {}, [], t)); const p = await boot(all);
+    p.fire('click', all[3]); assert.deepEqual(p.steps(), [{ type: 'keys' }]);
+    const x = el('button', {}, [], 'X'); const q = await boot([...'qwertzuiop'].map((t) => el('span', {}, [], t)).concat(x));
+    q.fire('click', x); assert.deepEqual(q.steps(), [{ type: 'keys' }]);
+  });
   it('the digits of a pad without a name are keys, also when shuffled or two on a key', async () => {
     const pad = (labels) => el('div', {}, labels.map((t) => el('button', {}, [], t)));
-    for (const x of [pad([...'8315079246']), pad(['1 or 7', '3 or 9', '0 or 4', '2 or 5', '6 or 8']), pad([...'123456789', '00', '0']), pad([...'qwertzuiopasdfghjkl'])]) {
-      const p = await boot([x]); p.fire('click', x.children[2]); assert.deepEqual(p.steps(), [{ type: 'keys' }], x.textContent);
+    for (const x of [pad([...'8315079246']), pad(['1 or 7', '3 or 9', '0 or 4', '2 or 5', '6 or 8']), pad([...'123456789', '00', '0']), pad([...'qwertzuiopasdfghjkl']), ...kinds()]) {
+      const p = await boot([x.root || x.parentElement || x]); p.fire('click', x.children[2]); assert.deepEqual(p.steps(), [{ type: 'keys' }], x.textContent);
     }
   });
   it('the text of a script is no label', async () => {
